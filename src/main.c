@@ -26,6 +26,35 @@
 #define ANGLE_STEP 0.1
 #define SPEED_STEP 1.0
 #define DRAG_SPEED_STEP 5.0
+#define KICK_STEP 1.0
+#define KICK_NUDGE 10.0     /* mm/s per press of the Kick box's buttons or of Up and Down in it */
+
+/* Under the Kick box: how fast the selected bumper threw the ball off in the
+ * saved shot and in the latest one, a row each. */
+#define SPEED_ROWS 2
+
+#define DRIFT_HEIGHT 16.0   /* px: the drift a bumper wears on the table */
+#define DRIFT_PAD 5.0
+#define DRIFT_FONT 11.0
+
+#define MINUS "\342\210\222"
+#define PLUS_MINUS "\302\261"
+/* The widest thing the panel may have to say beside the Kick box. */
+#define WIDEST_DRIFT "saved 2500 <b>" MINUS "2500</b>"
+
+/* A replay set off by a change of kick is played out on the spot, for this
+ * much table time; one still in play after that carries on live. */
+#define AT_ONCE_SECONDS PREDICT_SECONDS
+#define SPEED_MAX_HITS 3    /* of one shot's hits on that bumper; the rest are counted */
+
+/* A press on a bumper selects it, and moves it only once the pointer has gone
+ * this far, so that a click with an unsteady hand leaves the layout alone. */
+#define CLICK_SLACK 4.0     /* px */
+
+/* The selected bumper's mark: four corner arcs around it, outside the rings
+ * that the pointer and a replay put round a bumper. */
+#define SELECT_GAP 8.5      /* mm outside the bumper */
+#define SELECT_ARC (50.0 * PI / 180.0)
 
 #define FLASH_SECONDS 0.2
 
@@ -54,6 +83,14 @@
 #define NO_EARLIER_SHOT_TEXT "No earlier shot."
 #define NO_SAVED_SHOT_TEXT "No saved shot."
 
+/* The one button that undoes what a replay's ringed bumper did to the shot. */
+#define PUT_BACK_TEXT "Put ringed bumper back"
+#define PUT_BACK_TIP \
+    "Move the ringed bumper back to where it stood for the saved shot, and replay (B)"
+#define PUT_KICK_BACK_TEXT "Put ringed bumper's kick back"
+#define PUT_KICK_BACK_TIP \
+    "Give the ringed bumper the kick it had for the saved shot, and replay (B)"
+
 /* Each shot line's colour, shared by the line, its hit marks and its tag, and
  * the dark ink for text on that colour. */
 static const double LATEST_RGB[3] = {0.30, 0.79, 0.94}, LATEST_INK[3] = {0.02, 0.10, 0.17};
@@ -76,6 +113,8 @@ typedef struct {
     Bumper saved_bumpers[MAX_BUMPERS];   /* the same for the saved shot */
     ShotInputs latest_inputs, saved_inputs;  /* what went into each, to play it again */
     gboolean replaying;     /* the shot in play is the saved shot, played again */
+    gboolean latest_at_once;  /* the latest shot is a replay set off by a change of kick */
+    gboolean committing;    /* a shot about to be played is taking in the Kick box's number */
     ShotInputs replay_inputs;  /* what that shot is being played from */
     int latest_replays;     /* the saved shot the latest shot played again; 0 if it did not */
     gboolean held[MAX_FLIPPERS];  /* the flipper keys; they work the flippers except in a replay */
@@ -85,12 +124,21 @@ typedef struct {
     Pick drag, hover;
     int drag_index, hover_index;
     double grab_dx, grab_dy; /* dragged object's position minus the pointer's */
+    double press_x, press_y; /* canvas px where the drag's press landed */
+    gboolean drag_moving;    /* the pointer has left that spot: the object follows it */
+    int selected;            /* the bumper whose kick is in the panel, or -1 */
 
     double scale, ox, oy;    /* table mm -> canvas px */
 
     GtkWidget *window, *canvas, *angle_spin, *speed_spin, *preview_label, *last_label,
         *before_label, *saved_label, *parting_label, *latest_heading, *before_heading,
-        *save_button, *replay_button, *forget_button, *putback_button, *restore_button;
+        *save_button, *replay_button, *forget_button, *putback_button, *restore_button,
+        *bumper_heading, *kick_spin, *kick_note, *speeds, *speed_cells[SPEED_ROWS][3];
+    GtkWidget *kick_drift;   /* beside the Kick box: the saved shot's kick and the drift from it */
+    GtkWidget *reset_kicks_button;
+    /* What the Bumper section last said, and which bumpers had drifted, to tell a change. */
+    char *shown_note, *shown_drift, *shown_drifted;
+    GtkSizeGroup *row_labels; /* keeps the panel's number boxes in one column */
     gboolean syncing;        /* spin buttons are being set from the model */
     guint tick_id;
     gint64 last_frame;
@@ -174,6 +222,7 @@ static void trace_preview(App *a)
 }
 
 static void update_parting_controls(App *a);
+static void update_bumper_note(App *a);
 
 /* The layout or the shot changed. A resting ball follows its start position.
  * Lines of earlier shots stay, to compare against the new preview. */
@@ -182,7 +231,30 @@ static void edited(App *a)
     if (!a->sim.in_play)
         sim_reset(&a->sim);
     update_parting_controls(a);
+    update_bumper_note(a);
     refresh(a);
+}
+
+static gboolean has_selection(const App *a)
+{
+    return a->selected >= 0 && a->selected < a->table.n_bumpers;
+}
+
+/* Puts the selected bumper's kick in the panel's Kick box. With no bumper
+ * selected the box is empty and greyed out. Rewrites whatever is being typed
+ * there, so call only when the selection or the model's kick has changed. */
+static void sync_kick(App *a)
+{
+    gboolean selected = has_selection(a);
+    gtk_widget_set_sensitive(a->kick_spin, selected);
+    a->syncing = TRUE;
+    if (selected)
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(a->kick_spin),
+                                  a->table.bumpers[a->selected].kick);
+    else
+        gtk_entry_set_text(GTK_ENTRY(a->kick_spin), "");
+    a->syncing = FALSE;
+    update_bumper_note(a);
 }
 
 static void sync_spins(App *a)
@@ -223,6 +295,211 @@ static void set_heading(GtkWidget *label, const char *text)
     g_free(markup);
 }
 
+static gboolean latest_is_replay(const App *a);
+
+/* A speed as the panel gives it: to the nearest tenth of a mm/s, without the
+ * tenth when it is zero, so that a ball thrown off at a bumper's kick reads as
+ * that kick and one that bounced off a little faster does not. */
+static void speed_text(char *buf, size_t len, double speed)
+{
+    g_snprintf(buf, len, fabs(speed - rint(speed)) < 0.05 ? "%.0f" : "%.1f", speed);
+}
+
+/* How fast a bumper threw the ball off each time a shot struck it, with the
+ * numbers those hits carry on the shot's line. */
+static void describe_bumper_hits(GString *out, const ShotLine *line, int bumper, gboolean in_play)
+{
+    int listed = 0, more = 0;
+    for (int i = 0; i < line->n_hits; i++) {
+        const LineHit *hit = &line->hits[i];
+        if (hit->bumper != bumper)
+            continue;
+        if (listed == SPEED_MAX_HITS) {
+            more++;
+            continue;
+        }
+        char speed[32];
+        speed_text(speed, sizeof speed, hit->off);
+        g_string_append_printf(out, "%s%s\302\240(hit\302\240%d)", listed ? ", " : "off at ", speed,
+                               hit->number);
+        listed++;
+    }
+    if (more)
+        g_string_append_printf(out, " and %d more", more);
+    if (!listed)
+        g_string_append(out, in_play ? "has not struck it yet" : "did not strike it");
+}
+
+/* How far a bumper's kick is from the kick it had for the saved shot; 0 with
+ * no shot saved. */
+static double kick_drift(const App *a, int index)
+{
+    return has_saved(a) ? a->table.bumpers[index].kick - a->saved_bumpers[index].kick : 0;
+}
+
+/* A drift as the panel and the table give it: signed, in mm/s. */
+static void drift_text(char *buf, size_t len, double drift)
+{
+    char by[32];
+    speed_text(by, sizeof by, fabs(drift));
+    g_snprintf(buf, len, "%s%s", drift > 0 ? "+" : drift < 0 ? MINUS : PLUS_MINUS, by);
+}
+
+/* The button that gives every bumper the saved shot's kick again: there to be
+ * pressed while any bumper's kick has drifted from it. */
+static void update_kick_reset(App *a)
+{
+    GString *drifted = g_string_new(NULL);
+    int n = 0;
+    for (int i = 0; i < a->table.n_bumpers; i++) {
+        if (kick_drift(a, i) == 0)
+            continue;
+        g_string_append_printf(drifted, " %d:%+g", i, kick_drift(a, i));
+        n++;
+    }
+    if (!a->shown_drifted || strcmp(drifted->str, a->shown_drifted) != 0) {
+        g_free(a->shown_drifted);
+        a->shown_drifted = g_strdup(drifted->str);
+        gtk_widget_set_sensitive(a->reset_kicks_button, n > 0);
+        char tip[200];
+        g_snprintf(tip, sizeof tip,
+                   "Give every bumper the kick it had for the saved shot, and replay it. %s",
+                   n == 0   ? "No bumper's kick has drifted from it."
+                   : n == 1 ? "One bumper's kick has drifted from it: the one marked on the table."
+                            : "The bumpers marked on the table have drifted from it.");
+        gtk_widget_set_tooltip_text(a->reset_kicks_button, tip);
+        /* Tells a test driver which bumpers the table now marks, and by how much. */
+        trace(a, "drifted%s", n ? drifted->str : " none");
+    }
+    g_string_free(drifted, TRUE);
+}
+
+/* Beside the Kick box while a shot is saved: the kick the selected bumper had
+ * for that shot, and how far the kick in the box has drifted from it. */
+static void update_kick_drift(App *a)
+{
+    char markup[120] = "";
+    if (has_selection(a) && has_saved(a)) {
+        char saved[32], drift[40];
+        speed_text(saved, sizeof saved, a->saved_bumpers[a->selected].kick);
+        drift_text(drift, sizeof drift, kick_drift(a, a->selected));
+        g_snprintf(markup, sizeof markup, "saved %s <b>%s</b>", saved, drift);
+    }
+    if (a->shown_drift && strcmp(markup, a->shown_drift) == 0)
+        return;
+    g_free(a->shown_drift);
+    a->shown_drift = g_strdup(markup);
+    gtk_label_set_markup(GTK_LABEL(a->kick_drift), markup);
+    /* Tells a test driver what the panel now says there. */
+    const char *text = gtk_label_get_text(GTK_LABEL(a->kick_drift));
+    trace(a, "drift %s", *text ? text : "none");
+}
+
+typedef struct {
+    const char *name;
+    const ShotLine *line;
+    double kick;        /* the bumper's, when that shot left */
+    gboolean in_play;
+} SpeedRow;
+
+/* The Bumper section's heading and button, what is beside its Kick box, and
+ * what is under it. For the
+ * selected bumper that is a row for the saved shot and a row for the latest
+ * one, named as their tags on the table are: the kick the bumper had for that
+ * shot, and the speed the ball came off it at. A kick changes a path only
+ * where it changes that speed. Call when the selection or the saved shot
+ * changes, and when the latest shot starts, ends or strikes a bumper. */
+static void update_bumper_note(App *a)
+{
+    update_kick_drift(a);
+    update_kick_reset(a);
+    SpeedRow rows[SPEED_ROWS];
+    int n = 0;
+    const char *heading = "Bumper", *note = "Click a bumper on the table to select it.";
+    if (has_selection(a)) {
+        int i = a->selected;
+        heading = "Bumper (orange corners)";
+        note = "Throws the ball off at this speed or faster.";
+        if (has_saved(a))
+            rows[n++] = (SpeedRow){"Saved", &a->saved, a->saved_bumpers[i].kick, FALSE};
+        if (a->latest_shot && a->latest_shot != a->saved_shot)
+            rows[n++] = (SpeedRow){latest_is_replay(a) ? "Replay" : "Latest", &a->latest,
+                                   a->launch_bumpers[i].kick, a->sim.in_play};
+    }
+
+    char kick[SPEED_ROWS][40];
+    GString *hits[SPEED_ROWS], *all = g_string_new(n ? heading : note);
+    for (int r = 0; r < n; r++) {
+        char number[32];
+        speed_text(number, sizeof number, rows[r].kick);
+        g_snprintf(kick[r], sizeof kick[r], "kick %s", number);
+        hits[r] = g_string_new(NULL);
+        describe_bumper_hits(hits[r], rows[r].line, a->selected, rows[r].in_play);
+        g_string_append_printf(all, "|%s, %s: %s", rows[r].name, kick[r], hits[r]->str);
+    }
+    /* Leave the panel alone, and whatever is being read in it, unless it has
+     * something new to say. */
+    if (!a->shown_note || strcmp(all->str, a->shown_note) != 0) {
+        set_heading(a->bumper_heading, heading);
+        gtk_label_set_text(GTK_LABEL(a->kick_note), note);
+        gtk_widget_set_visible(a->kick_note, n == 0);
+        gtk_widget_set_visible(a->speeds, n > 0);
+        for (int r = 0; r < SPEED_ROWS; r++) {
+            const char *cells[] = {r < n ? rows[r].name : "", r < n ? kick[r] : "",
+                                   r < n ? hits[r]->str : ""};
+            for (int c = 0; c < 3; c++) {
+                gtk_label_set_text(GTK_LABEL(a->speed_cells[r][c]), cells[c]);
+                gtk_widget_set_visible(a->speed_cells[r][c], r < n);
+            }
+        }
+        /* Tells a test driver what the panel now says. */
+        trace(a, "note %s", n ? strchr(all->str, '|') + 1 : all->str);
+        g_free(a->shown_note);
+        a->shown_note = g_strdup(all->str);
+    }
+    for (int r = 0; r < n; r++)
+        g_string_free(hits[r], TRUE);
+    g_string_free(all, TRUE);
+}
+
+/* Gives a bumper another kick, kept at the precision the Kick box displays,
+ * and returns whether that changed it. A number that the kick it has already
+ * displays as changes nothing, so a fixture's finer kick outlasts being shown;
+ * rint rounds as the box does. */
+static gboolean set_kick(App *a, int index, double kick)
+{
+    if (index < 0 || index >= a->table.n_bumpers)
+        return FALSE;
+    double shown = rint(a->table.bumpers[index].kick / KICK_STEP) * KICK_STEP;
+    kick = rint(CLAMP(kick, 0.0, BUMPER_MAX_KICK) / KICK_STEP) * KICK_STEP;
+    if (kick == shown || !table_set_bumper_kick(&a->table, index, kick))
+        return FALSE;
+    if (index == a->selected && gtk_spin_button_get_value(GTK_SPIN_BUTTON(a->kick_spin)) != kick)
+        sync_kick(a);
+    trace(a, "kick bumper=%d kick=%g", index, a->table.bumpers[index].kick);
+    edited(a);
+    trace_preview(a);
+    return TRUE;
+}
+
+/* Selects a bumper, or none with -1. The selected bumper's kick goes in the
+ * Kick box, which takes the keyboard with the number marked: typing replaces
+ * it, and Up and Down nudge it. */
+static void select_bumper(App *a, int index)
+{
+    gboolean changed = index != a->selected;
+    a->selected = index;
+    sync_kick(a);
+    if (has_selection(a)) {
+        gtk_widget_grab_focus(a->kick_spin);
+        trace(a, "select bumper=%d kick=%g field=%s", index, a->table.bumpers[index].kick,
+              gtk_entry_get_text(GTK_ENTRY(a->kick_spin)));
+    } else if (changed) {
+        trace(a, "select none");
+    }
+    gtk_widget_queue_draw(a->canvas);
+}
+
 /* The latest shot is the saved shot played again, and that shot is still the
  * one saved. */
 static gboolean latest_is_replay(const App *a)
@@ -236,24 +513,32 @@ static gboolean shows_parting(const App *a)
     return a->parted && latest_is_replay(a);
 }
 
-/* The bumper ringed for parting the replay from the saved line, if it is not
- * where it stood for the saved shot. */
-static gboolean ringed_bumper_moved(const App *a, int *index)
+typedef enum { UNDO_NOTHING, UNDO_MOVE, UNDO_KICK } Undo;
+
+/* What has changed, since the saved shot, about the bumper ringed for parting
+ * the replay from the saved line, and so what putting it back would undo: its
+ * kick if it threw the two shots off the same spot differently, else its
+ * place. */
+static Undo ringed_bumper_change(const App *a, int *index)
 {
     int i = a->parting.bumper;
     if (!shows_parting(a) || i < 0 || i >= a->table.n_bumpers)
-        return FALSE;
+        return UNDO_NOTHING;
     *index = i;
-    return a->table.bumpers[i].x != a->saved_bumpers[i].x ||
-           a->table.bumpers[i].y != a->saved_bumpers[i].y;
+    const Bumper *now = &a->table.bumpers[i], *was = &a->saved_bumpers[i];
+    if (a->parting.struck == STRUCK_ALIKE && now->kick != was->kick)
+        return UNDO_KICK;
+    return now->x != was->x || now->y != was->y ? UNDO_MOVE : UNDO_NOTHING;
 }
 
-/* Whether that bumper can go back to exactly where it stood for the saved
- * shot: nothing placed since, another bumper or the ball, is in the way. */
+/* Whether that change can be undone. A kick always can. A bumper can go back
+ * to exactly where it stood for the saved shot unless something placed since,
+ * another bumper or the ball, is in the way. */
 static gboolean can_put_back(const App *a, int *index)
 {
-    if (!ringed_bumper_moved(a, index))
-        return FALSE;
+    Undo undo = ringed_bumper_change(a, index);
+    if (undo != UNDO_MOVE)
+        return undo == UNDO_KICK;
     Bumper was = a->saved_bumpers[*index];
     Table trial = a->table;
     return table_place_bumper(&trial, *index, was.x, was.y) &&
@@ -265,10 +550,17 @@ static gboolean can_put_back(const App *a, int *index)
  * parts or ends, and whenever the layout changes. */
 static void update_parting_controls(App *a)
 {
-    int index;
-    gboolean moved = ringed_bumper_moved(a, &index), free = can_put_back(a, &index);
-    gtk_widget_set_visible(a->putback_button, moved);
-    gtk_widget_set_sensitive(a->putback_button, free);
+    int index = -1;
+    Undo undo = ringed_bumper_change(a, &index);
+    gboolean able = can_put_back(a, &index);
+    const char *name = undo == UNDO_KICK ? PUT_KICK_BACK_TEXT : PUT_BACK_TEXT;
+    if (strcmp(gtk_button_get_label(GTK_BUTTON(a->putback_button)), name) != 0) {
+        gtk_button_set_label(GTK_BUTTON(a->putback_button), name);
+        gtk_widget_set_tooltip_text(a->putback_button,
+                                    undo == UNDO_KICK ? PUT_KICK_BACK_TIP : PUT_BACK_TIP);
+    }
+    gtk_widget_set_visible(a->putback_button, undo != UNDO_NOTHING);
+    gtk_widget_set_sensitive(a->putback_button, able);
     if (!latest_is_replay(a)) {
         gtk_widget_hide(a->parting_label);
         return;
@@ -278,13 +570,25 @@ static void update_parting_controls(App *a)
         [STRUCK_FIRST] = ", where the saved shot struck the ringed bumper.",
         [STRUCK_SECOND] = ", where it struck the ringed bumper and the saved shot did not.",
         [STRUCK_BOTH] = ", where it struck the ringed bumper at another spot than the saved shot.",
+        [STRUCK_ALIKE] = ", where the ringed bumper threw it off at another speed than the saved "
+                         "shot.",
     };
-    char text[280];
+    char text[320], kicked[160];
+    const char *reason = why[a->parting.struck];
+    if (undo == UNDO_KICK) {
+        double now = a->table.bumpers[index].kick, was = a->saved_bumpers[index].kick;
+        g_snprintf(kicked, sizeof kicked,
+                   ", where the ringed bumper threw it off %s than the saved shot: its kick "
+                   "is %g\302\240mm/s and was %g.",
+                   now > was ? "faster" : "slower", now, was);
+        reason = kicked;
+    }
     if (a->parted)
         g_snprintf(text, sizeof text,
                    "Left the green line after %.2f\302\240s, at the diamond mark%s%s",
-                   a->parting.step * SIM_DT, why[a->parting.struck],
-                   moved && !free ? " It cannot be put back: its old place is taken." : "");
+                   a->parting.step * SIM_DT, reason,
+                   undo == UNDO_MOVE && !able ? " It cannot be put back: its old place is taken."
+                                              : "");
     else
         g_snprintf(text, sizeof text, "%s",
                    a->sim.in_play ? "On the green line so far." : "Stayed on the green line.");
@@ -299,7 +603,7 @@ static void find_parting(App *a)
         !shotline_parting(&a->saved, &a->latest, &a->parting))
         return;
     a->parted = TRUE;
-    static const char *const struck[] = {"neither", "saved", "replay", "both"};
+    static const char *const struck[] = {"neither", "saved", "replay", "both", "alike"};
     trace(a, "parting t=%.3f x=%.2f y=%.2f bumper=%d struck=%s", a->parting.step * SIM_DT,
           a->parting.at.x, a->parting.at.y, a->parting.bumper, struck[a->parting.struck]);
     update_parting_controls(a);
@@ -311,6 +615,7 @@ static void find_parting(App *a)
 static void update_saved_controls(App *a)
 {
     update_parting_controls(a);
+    update_bumper_note(a);
     gtk_widget_set_sensitive(a->save_button, can_save(a));
     gtk_widget_set_sensitive(a->replay_button, has_saved(a));
     gtk_widget_set_sensitive(a->forget_button, has_saved(a));
@@ -388,6 +693,8 @@ static void step(App *a)
         trace(a, "hit number=%d bumper=%d x=%.2f y=%.2f t=%.3f", hit->number, hit->bumper,
               hit->at.x, hit->at.y, sim_time(&a->sim));
     }
+    if (a->latest.hits_seen != marked)
+        update_bumper_note(a);
     if (a->replaying)
         find_parting(a);
     if (!a->sim.in_play)
@@ -442,15 +749,26 @@ static void set_cursor(App *a, const char *name)
  * was, and the flippers do what they did then instead of answering the keys.
  * On an unchanged table it retraces the saved line; where it leaves that line
  * is what the layout's changes did to the shot. */
-static void play(App *a, gboolean replay)
+static void play(App *a, gboolean replay, gboolean at_once)
 {
+    /* A kick typed in the box but not yet entered counts for this shot, which
+     * is then the answer to it: it sets off no replay of its own. */
+    if (has_selection(a)) {
+        a->committing = TRUE;
+        gtk_spin_button_update(GTK_SPIN_BUTTON(a->kick_spin));
+        a->committing = FALSE;
+    }
     if (a->drag == PICK_BALL || a->drag == PICK_AIM)
         a->drag = PICK_NONE;
     a->hover = PICK_NONE;
     set_cursor(a, NULL);
     if (a->sim.in_play)
         finish_shot(a, FALSE);
-    if (a->latest.n_points >= 2) {
+    /* Replays played at once, one after another as a kick is nudged, are one
+     * shot being adjusted: each takes the place of the one before it. */
+    gboolean in_place = at_once && a->latest_at_once && latest_is_replay(a);
+    a->latest_at_once = at_once;
+    if (a->latest.n_points >= 2 && !in_place) {
         /* The shot just played becomes the one to compare the new shot with. */
         a->before = a->latest;
         a->before_shot = a->latest_shot;
@@ -464,7 +782,7 @@ static void play(App *a, gboolean replay)
         a->replay_inputs = a->saved_inputs;
         shot = &a->replay_inputs.shot;
         inputs_launch(&a->replay_inputs, &a->sim);
-        trace(a, "replay saved=%d", a->saved_shot);
+        trace(a, at_once ? "replay saved=%d at-once" : "replay saved=%d", a->saved_shot);
     } else {
         sim_launch(&a->sim);
     }
@@ -481,18 +799,54 @@ static void play(App *a, gboolean replay)
     trace(a, "launch x=%.1f y=%.1f angle=%.1f speed=%.0f", a->sim.x, a->sim.y, shot->angle_deg,
           shot->speed);
     start_ticking(a);
+    if (at_once) {
+        long limit = (long)(AT_ONCE_SECONDS / SIM_DT + 0.5);
+        while (a->sim.in_play && a->sim.steps < limit)
+            step(a);
+    }
     gtk_widget_queue_draw(a->canvas);
 }
 
 static void launch(App *a)
 {
-    play(a, FALSE);
+    play(a, FALSE, FALSE);
 }
 
 static void replay_saved(App *a)
 {
     if (has_saved(a))
-        play(a, TRUE);
+        play(a, TRUE, FALSE);
+}
+
+/* The answer to a change of kick while a shot is saved: the saved shot is
+ * replayed and played out on the spot, so that its whole line, and what the
+ * panel says of it, follow the kick as it is nudged. A shot launched from the
+ * ball's start and still in play is left to run; the kick has changed for it
+ * too. */
+static void replay_at_once(App *a)
+{
+    if (has_saved(a) && (!a->sim.in_play || a->replaying))
+        play(a, TRUE, TRUE);
+}
+
+/* Gives every bumper whose kick has drifted the kick it had for the saved
+ * shot, all in one go, and replays at once as any change of kick does. */
+static void reset_kicks(App *a)
+{
+    int n = 0;
+    for (int i = 0; i < a->table.n_bumpers; i++) {
+        if (kick_drift(a, i) == 0)
+            continue;
+        a->table.bumpers[i].kick = a->saved_bumpers[i].kick;
+        n++;
+    }
+    if (n == 0)
+        return;
+    sync_kick(a);
+    trace(a, "kicks-reset n=%d", n);
+    edited(a);
+    trace_preview(a);
+    replay_at_once(a);
 }
 
 /* Keeps the latest shot, as it was played, on the table: its line stays put
@@ -527,22 +881,32 @@ static void forget_saved(App *a)
 }
 
 /* Puts the ringed bumper, the one that parted the replay from the saved line,
- * back exactly where it stood for the saved shot, and replays at once: the
- * replay now keeps to the saved line there, as far as the next thing that has
- * changed. */
+ * back as it was for the saved shot, and replays at once: exactly where it
+ * stood then, or with the kick it had then if its kick is what parted them.
+ * The replay now keeps to the saved line there, as far as the next thing that
+ * has changed. */
 static void put_bumper_back(App *a)
 {
-    int i;
+    int i = -1;
+    Undo undo = ringed_bumper_change(a, &i);
     if (!can_put_back(a, &i)) {
-        if (ringed_bumper_moved(a, &i))
+        if (undo != UNDO_NOTHING)
             trace(a, "putback blocked bumper=%d", i);
         return;
     }
-    a->table.bumpers[i].x = a->saved_bumpers[i].x;
-    a->table.bumpers[i].y = a->saved_bumpers[i].y;
-    if (a->drag == PICK_BUMPER && a->drag_index == i)
-        a->drag = PICK_NONE;
-    trace(a, "putback bumper=%d x=%.2f y=%.2f", i, a->table.bumpers[i].x, a->table.bumpers[i].y);
+    if (undo == UNDO_KICK) {
+        a->table.bumpers[i].kick = a->saved_bumpers[i].kick;
+        if (i == a->selected)
+            sync_kick(a);
+        trace(a, "putback bumper=%d kick=%g", i, a->table.bumpers[i].kick);
+    } else {
+        a->table.bumpers[i].x = a->saved_bumpers[i].x;
+        a->table.bumpers[i].y = a->saved_bumpers[i].y;
+        if (a->drag == PICK_BUMPER && a->drag_index == i)
+            a->drag = PICK_NONE;
+        trace(a, "putback bumper=%d x=%.2f y=%.2f", i, a->table.bumpers[i].x,
+              a->table.bumpers[i].y);
+    }
     edited(a);
     trace_preview(a);
     replay_saved(a);
@@ -565,6 +929,7 @@ static void restore_table(App *a)
     sim_reset(&a->sim);
     clear_lines(a);
     sync_spins(a);
+    sync_kick(a);
     refresh(a);
     trace(a, "restore");
     trace_preview(a);
@@ -635,6 +1000,16 @@ static void trace_view(App *a)
     trace_button(a, "replay", a->replay_button);
     trace_button(a, "forget", a->forget_button);
     trace_button(a, "restore", a->restore_button);
+
+    /* The Kick box: its corner on screen and its size. */
+    int kx, ky;
+    if (gtk_widget_translate_coordinates(a->kick_spin, a->window, 0, 0, &kx, &ky)) {
+        gdk_window_get_origin(gtk_widget_get_window(a->window), &rx, &ry);
+        trace(a, "field kick x=%d y=%d w=%d h=%d", rx + kx, ry + ky,
+              gtk_widget_get_allocated_width(a->kick_spin),
+              gtk_widget_get_allocated_height(a->kick_spin));
+    }
+    trace_button(a, "resetkicks", a->reset_kicks_button);
 }
 
 static void circle(cairo_t *cr, double x, double y, double r)
@@ -972,6 +1347,28 @@ static void draw_bumpers(cairo_t *cr, const App *a)
     }
 }
 
+/* Four corner arcs around the selected bumper, in the aim handle's colour.
+ * Drawn under the hit marks, whose numbers stay readable. */
+static void draw_selection(cairo_t *cr, const App *a)
+{
+    if (!has_selection(a))
+        return;
+    const Bumper *b = &a->table.bumpers[a->selected];
+    for (int corner = 0; corner < 4; corner++) {
+        double middle = PI / 4 + corner * PI / 2;
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, b->x, b->y, b->r + SELECT_GAP, middle - SELECT_ARC / 2,
+                  middle + SELECT_ARC / 2);
+    }
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_source_rgba(cr, 0.03, 0.05, 0.10, 0.9);
+    cairo_set_line_width(cr, 5.5 / a->scale);
+    cairo_stroke_preserve(cr);
+    cairo_set_source_rgb(cr, 1.0, 0.72, 0.10);
+    cairo_set_line_width(cr, 3.0 / a->scale);
+    cairo_stroke(cr);
+}
+
 static void draw_flippers(cairo_t *cr, const App *a)
 {
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
@@ -1154,6 +1551,37 @@ static void line_end(const App *a, const ShotLine *line, double *x, double *y)
  * saying which shot it is; the latest shot's says Replay when it is the saved
  * shot played again. A tag sits at the end of its line; during play the latest
  * shot's tag rides with the ball and the saved shot's with its ball. */
+/* On every bumper whose kick is not what it was for the saved shot, how far it
+ * has drifted: after more than one has been changed, the table shows which.
+ * In canvas px, like the aim readout, to stay readable at any zoom. */
+static void draw_kick_drifts(cairo_t *cr, const App *a)
+{
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, DRIFT_FONT);
+    cairo_font_extents_t font;
+    cairo_font_extents(cr, &font);
+    for (int i = 0; i < a->table.n_bumpers; i++) {
+        if (kick_drift(a, i) == 0)
+            continue;
+        char text[40];
+        drift_text(text, sizeof text, kick_drift(a, i));
+        cairo_text_extents_t ext;
+        cairo_text_extents(cr, text, &ext);
+        double w = ext.x_advance + 2 * DRIFT_PAD, h = DRIFT_HEIGHT, r = h / 2;
+        double x = a->ox + a->table.bumpers[i].x * a->scale - w / 2;
+        double y = a->oy + a->table.bumpers[i].y * a->scale - h / 2;
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, x + w - r, y + r, r, -PI / 2, PI / 2);
+        cairo_arc(cr, x + r, y + r, r, PI / 2, 3 * PI / 2);
+        cairo_close_path(cr);
+        cairo_set_source_rgba(cr, 0.05, 0.06, 0.08, 0.92);
+        cairo_fill(cr);
+        cairo_move_to(cr, x + DRIFT_PAD, y + (h - font.ascent - font.descent) / 2 + font.ascent);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_show_text(cr, text);
+    }
+}
+
 static void draw_tags(cairo_t *cr, App *a, double canvas_w, double canvas_h)
 {
     Tag tags[MAX_TAGS];
@@ -1254,6 +1682,7 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
     draw_flippers(cr, a);
     draw_start(cr, a);
     draw_parting_bumper(cr, a);
+    draw_selection(cr, a);
     draw_all_hit_marks(cr, a);
     draw_parting(cr, a);
     draw_saved_ball(cr, a);
@@ -1261,6 +1690,7 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
     cairo_restore(cr);
 
     double width = gtk_widget_get_allocated_width(widget);
+    draw_kick_drifts(cr, a);
     draw_tags(cr, a, width, gtk_widget_get_allocated_height(widget));
     draw_aim_readout(cr, a, width);
     return FALSE;
@@ -1373,11 +1803,17 @@ static gboolean on_press(GtkWidget *widget, GdkEventButton *e, gpointer data)
     case PICK_BUMPER:
         ox = a->table.bumpers[a->drag_index].x;
         oy = a->table.bumpers[a->drag_index].y;
+        select_bumper(a, a->drag_index);
         break;
     case PICK_NONE:
+        /* A press on the bare table lets go of the selected bumper. */
+        select_bumper(a, -1);
         return TRUE;
     }
     a->drag = target;
+    a->drag_moving = target != PICK_BUMPER;
+    a->press_x = e->x;
+    a->press_y = e->y;
     a->grab_dx = ox - x;
     a->grab_dy = oy - y;
     set_cursor(a, "grabbing");
@@ -1391,10 +1827,14 @@ static gboolean on_motion(GtkWidget *widget, GdkEventMotion *e, gpointer data)
     (void)widget;
     double x, y;
     to_table(a, e->x, e->y, &x, &y);
-    if (a->drag != PICK_NONE)
-        drag_to(a, x, y);
-    else
+    if (a->drag == PICK_NONE) {
         update_hover(a, x, y);
+        return TRUE;
+    }
+    if (!a->drag_moving && distance(e->x, e->y, a->press_x, a->press_y) >= CLICK_SLACK)
+        a->drag_moving = TRUE;
+    if (a->drag_moving)
+        drag_to(a, x, y);
     return TRUE;
 }
 
@@ -1405,6 +1845,9 @@ static gboolean on_release(GtkWidget *widget, GdkEventButton *e, gpointer data)
     if (e->button != GDK_BUTTON_PRIMARY)
         return TRUE;
     const Table *t = &a->table;
+    /* A click that only selected a bumper moved nothing. */
+    if (!a->drag_moving)
+        a->drag = PICK_NONE;
     switch (a->drag) {
     case PICK_BALL:
         trace(a, "ball x=%.2f y=%.2f", t->ball_x, t->ball_y);
@@ -1519,6 +1962,15 @@ static void on_spin_changed(GtkSpinButton *spin, gpointer data)
     trace_preview(a);
 }
 
+static void on_kick_changed(GtkSpinButton *spin, gpointer data)
+{
+    App *a = data;
+    if (a->syncing || !has_selection(a))
+        return;
+    if (set_kick(a, a->selected, gtk_spin_button_get_value(spin)) && !a->committing)
+        replay_at_once(a);
+}
+
 static void on_launch_clicked(GtkButton *button, gpointer data)
 {
     (void)button;
@@ -1541,6 +1993,12 @@ static void on_replay_clicked(GtkButton *button, gpointer data)
 {
     (void)button;
     replay_saved(data);
+}
+
+static void on_reset_kicks_clicked(GtkButton *button, gpointer data)
+{
+    (void)button;
+    reset_kicks(data);
 }
 
 static void on_putback_clicked(GtkButton *button, gpointer data)
@@ -1596,14 +2054,15 @@ static GtkWidget *button(const char *text, GCallback callback, App *a)
 }
 
 static GtkWidget *spin_row(GtkGrid *grid, int row, const char *name, const char *unit, double lo,
-                           double hi, double step, int digits, App *a)
+                           double hi, double step, int digits, GCallback changed, App *a)
 {
     GtkWidget *label = gtk_label_new(name);
     gtk_label_set_xalign(GTK_LABEL(label), 0);
+    gtk_size_group_add_widget(a->row_labels, label);
     GtkWidget *spin = gtk_spin_button_new_with_range(lo, hi, step);
     gtk_spin_button_set_digits(GTK_SPIN_BUTTON(spin), (guint)digits);
     gtk_entry_set_width_chars(GTK_ENTRY(spin), 7);
-    g_signal_connect(spin, "value-changed", G_CALLBACK(on_spin_changed), a);
+    g_signal_connect(spin, "value-changed", changed, a);
     gtk_grid_attach(grid, label, 0, row, 1, 1);
     gtk_grid_attach(grid, spin, 1, row, 1, 1);
     GtkWidget *unit_label = gtk_label_new(unit);
@@ -1617,13 +2076,16 @@ static GtkWidget *build_panel(App *a)
     GtkWidget *panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     g_object_set(panel, "margin", 14, NULL);
     GtkBox *box = GTK_BOX(panel);
+    a->row_labels = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
 
     gtk_box_pack_start(box, heading("Shot"), FALSE, FALSE, 0);
     GtkWidget *grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
-    a->angle_spin = spin_row(GTK_GRID(grid), 0, "Angle", "\302\260", -179.9, 180.0, 0.5, 1, a);
-    a->speed_spin = spin_row(GTK_GRID(grid), 1, "Speed", "mm/s", 0, SHOT_MAX_SPEED, 10, 0, a);
+    a->angle_spin = spin_row(GTK_GRID(grid), 0, "Angle", "\302\260", -179.9, 180.0, 0.5, 1,
+                             G_CALLBACK(on_spin_changed), a);
+    a->speed_spin = spin_row(GTK_GRID(grid), 1, "Speed", "mm/s", 0, SHOT_MAX_SPEED, 10, 0,
+                             G_CALLBACK(on_spin_changed), a);
     gtk_box_pack_start(box, grid, FALSE, FALSE, 0);
     gtk_box_pack_start(box, paragraph("0\302\260 is straight up the table; negative aims left."),
                        FALSE, FALSE, 0);
@@ -1649,6 +2111,68 @@ static GtkWidget *build_panel(App *a)
     gtk_box_pack_start(GTK_BOX(saving), a->forget_button, TRUE, TRUE, 0);
     gtk_box_pack_start(box, saving, FALSE, FALSE, 0);
 
+    GtkWidget *bumper_top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    a->bumper_heading = heading("");
+    gtk_box_pack_start(GTK_BOX(bumper_top), a->bumper_heading, TRUE, TRUE, 0);
+    a->reset_kicks_button = button("Reset kicks", G_CALLBACK(on_reset_kicks_clicked), a);
+    /* The keyboard stays in the Kick box, to go on nudging from the saved kick. */
+    gtk_widget_set_focus_on_click(a->reset_kicks_button, FALSE);
+    gtk_box_pack_end(GTK_BOX(bumper_top), a->reset_kicks_button, FALSE, FALSE, 0);
+    gtk_box_pack_start(box, bumper_top, FALSE, FALSE, 0);
+    GtkWidget *bumper = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(bumper), 8);
+    a->kick_spin = spin_row(GTK_GRID(bumper), 0, "Kick", "mm/s", 0, BUMPER_MAX_KICK, KICK_NUDGE,
+                            0, G_CALLBACK(on_kick_changed), a);
+    gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(a->kick_spin), TRUE);
+    /* No climb rate: a held arrow or button keeps to one nudge at a time, so
+     * the replay's line can be followed as it moves. */
+    gtk_spin_button_configure(GTK_SPIN_BUTTON(a->kick_spin), NULL, 0, 0);
+    gtk_widget_set_tooltip_text(a->kick_spin,
+                                "The least speed the selected bumper throws the ball off at. "
+                                "A ball that bounces off faster by itself is not slowed. "
+                                "While a shot is saved, each change replays it at once.");
+    a->kick_drift = gtk_label_new(NULL);
+    gtk_label_set_xalign(GTK_LABEL(a->kick_drift), 0);
+    gtk_widget_set_tooltip_text(a->kick_drift,
+                                "The kick this bumper had for the saved shot, and how far the "
+                                "kick in the box is from it, in mm/s.");
+    /* Room for the most it can say is kept always, so that the panel does not
+     * change width as the numbers do. */
+    PangoLayout *widest = gtk_widget_create_pango_layout(a->kick_drift, NULL);
+    pango_layout_set_markup(widest, WIDEST_DRIFT, -1);
+    int drift_width;
+    pango_layout_get_pixel_size(widest, &drift_width, NULL);
+    g_object_unref(widest);
+    gtk_widget_set_size_request(a->kick_drift, drift_width, -1);
+    gtk_grid_attach(GTK_GRID(bumper), a->kick_drift, 3, 0, 1, 1);
+    gtk_box_pack_start(box, bumper, FALSE, FALSE, 0);
+    a->kick_note = paragraph("");
+    gtk_widget_set_no_show_all(a->kick_note, TRUE);
+    gtk_box_pack_start(box, a->kick_note, FALSE, FALSE, 0);
+    a->speeds = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(a->speeds), 10);
+    gtk_grid_set_row_spacing(GTK_GRID(a->speeds), 2);
+    gtk_widget_set_no_show_all(a->speeds, TRUE);
+    for (int r = 0; r < SPEED_ROWS; r++) {
+        for (int c = 0; c < 3; c++) {
+            /* The last column takes the room that is left and wraps in it. */
+            GtkWidget *cell = c == 2 ? paragraph("") : gtk_label_new("");
+            gtk_label_set_xalign(GTK_LABEL(cell), 0);
+            gtk_widget_set_valign(cell, GTK_ALIGN_START);
+            gtk_widget_set_hexpand(cell, c == 2);
+            gtk_grid_attach(GTK_GRID(a->speeds), cell, c, r, 1, 1);
+            a->speed_cells[r][c] = cell;
+        }
+    }
+    /* Said outright, so that the column's wish for room stops here and does
+     * not widen the panel. */
+    gtk_widget_set_hexpand(a->speeds, FALSE);
+    gtk_widget_set_tooltip_text(a->speeds,
+                                "The kick the selected bumper had for each shot, and how fast "
+                                "it threw the ball off at each of that shot's hits on it, in "
+                                "mm/s.");
+    gtk_box_pack_start(box, a->speeds, FALSE, FALSE, 0);
+
     gtk_box_pack_start(box, heading("Preview (flippers at rest)"), FALSE, FALSE, 0);
     a->preview_label = paragraph("");
     gtk_box_pack_start(box, a->preview_label, FALSE, FALSE, 0);
@@ -1660,10 +2184,8 @@ static GtkWidget *build_panel(App *a)
     a->parting_label = paragraph("");
     gtk_widget_set_no_show_all(a->parting_label, TRUE);
     gtk_box_pack_start(box, a->parting_label, FALSE, FALSE, 0);
-    a->putback_button = button("Put ringed bumper back", G_CALLBACK(on_putback_clicked), a);
-    gtk_widget_set_tooltip_text(a->putback_button,
-                                "Move the ringed bumper back to where it stood for the saved "
-                                "shot, and replay (B)");
+    a->putback_button = button(PUT_BACK_TEXT, G_CALLBACK(on_putback_clicked), a);
+    gtk_widget_set_tooltip_text(a->putback_button, PUT_BACK_TIP);
     gtk_widget_set_no_show_all(a->putback_button, TRUE);
     g_signal_connect(a->putback_button, "size-allocate", G_CALLBACK(on_putback_allocated), a);
     gtk_box_pack_start(box, a->putback_button, FALSE, FALSE, 0);
@@ -1685,6 +2207,7 @@ static GtkWidget *build_panel(App *a)
         paragraph("Drag the ball to place it.\n"
                   "Drag the orange handle to aim and set the speed.\n"
                   "Drag a bumper to move it, even mid-shot.\n"
+                  "Click a bumper to select it and set its kick.\n"
                   "Space launches, or replays the shot.\n"
                   "R puts the ball back; R again clears the shot lines.\n"
                   "S saves the latest shot to replay beside new ones.\n"
@@ -1703,7 +2226,7 @@ static void build_window(App *a)
 {
     a->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(a->window), "Pinball Table Lab");
-    gtk_window_set_default_size(GTK_WINDOW(a->window), 880, 840);
+    gtk_window_set_default_size(GTK_WINDOW(a->window), 902, 970);
     g_signal_connect(a->window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     g_signal_connect(a->window, "key-press-event", G_CALLBACK(on_key), a);
     g_signal_connect(a->window, "key-release-event", G_CALLBACK(on_key), a);
@@ -1755,6 +2278,7 @@ int main(int argc, char **argv)
     App *a = g_new0(App, 1);
     a->trace = want_trace;
     a->hover_index = -1;
+    a->selected = -1;
     char err[512];
     if (!table_load(path, &a->loaded, err, sizeof err)) {
         fprintf(stderr, "pinball-lab: %s\n", err);
@@ -1766,6 +2290,7 @@ int main(int argc, char **argv)
     build_window(a);
     update_view(a);
     sync_spins(a);
+    sync_kick(a);
     refresh(a);
     gtk_widget_show_all(a->window);
     gtk_widget_grab_focus(a->canvas);

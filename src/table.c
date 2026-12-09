@@ -153,12 +153,22 @@ static void read_table(Loader *ld, const Json *root, Table *t)
             return;
         }
         for (size_t i = 0; i < bumpers->count; i++) {
-            double v[3];
-            if (!number_list(bumpers->items[i], v, 3) || !(v[2] > 0)) {
-                load_error(ld, "bumpers[%zu] must be [x, y, radius] with a positive radius", i);
+            const Json *b = bumpers->items[i];
+            double v[4] = {0, 0, 0, BUMPER_DEFAULT_KICK};
+            size_t n = b->type == JSON_ARRAY && b->count == 4 ? 4 : 3;
+            if (!number_list(b, v, n) || !(v[2] > 0)) {
+                load_error(ld,
+                           "bumpers[%zu] must be [x, y, radius] or [x, y, radius, kick] "
+                           "with a positive radius",
+                           i);
                 return;
             }
-            t->bumpers[i] = (Bumper){v[0], v[1], v[2]};
+            if (!(v[3] >= 0 && v[3] <= BUMPER_MAX_KICK)) {
+                load_error(ld, "bumpers[%zu] must have a kick from 0 to %.0f", i,
+                           BUMPER_MAX_KICK);
+                return;
+            }
+            t->bumpers[i] = (Bumper){v[0], v[1], v[2], v[3]};
         }
         t->n_bumpers = (int)bumpers->count;
     }
@@ -317,10 +327,18 @@ bool table_place_bumper(Table *t, int index, double x, double y)
     for (int i = 0; i < t->n_bumpers; i++)
         if (i != index)
             others[n++] = t->bumpers[i];
-    others[n++] = (Bumper){t->ball_x, t->ball_y, t->ball_r};
+    others[n++] = (Bumper){.x = t->ball_x, .y = t->ball_y, .r = t->ball_r};
     if (!settle(t, &x, &y, t->bumpers[index].r, others, n))
         return false;
     t->bumpers[index].x = x;
     t->bumpers[index].y = y;
+    return true;
+}
+
+bool table_set_bumper_kick(Table *t, int index, double kick)
+{
+    if (index < 0 || index >= t->n_bumpers || isnan(kick))
+        return false;
+    t->bumpers[index].kick = clamp(kick, 0, BUMPER_MAX_KICK);
     return true;
 }

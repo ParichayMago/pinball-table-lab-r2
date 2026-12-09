@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end check of the window: place the ball, drag a bumper, aim, launch,
 compare a shot with the one before it, save a shot to keep its path beside
-later ones, replay the saved shot on a changed table, and put back the bumper
-that changed it.
+later ones, replay the saved shot on a changed table, put back the bumper
+that changed it, and select a bumper to type or nudge its kick, which replays
+the saved shot at once.
 
 Starts the built app on a private Xvfb display, works it with real pointer and
 key events through xdotool, and reads what happened from the app's --trace
@@ -30,7 +31,7 @@ APP = os.path.join(ROOT, "build", "pinball-lab")
 FIXTURE = os.path.join(ROOT, "fixtures", "table.json")
 SHOTS = os.path.join(ROOT, "build")
 
-RUN_LIMIT = 120  # seconds for the whole run, enforced with SIGALRM
+RUN_LIMIT = 180  # seconds for the whole run, enforced with SIGALRM
 PIXEL = 1.5  # mm: a pointer position is only good to about a pixel
 
 # Mirrors the handle geometry in src/main.c.
@@ -40,6 +41,7 @@ MARK_RADIUS = 9.0  # px
 SAVED_MARK_RADIUS = 11.5  # px
 PARTING_SIZE = 18.0  # px
 PARTING_RING_GAP = 4.5  # mm
+SELECT_GAP = 8.5  # mm
 AIM_GAP = 8.0
 AIM_SCALE = 0.05
 
@@ -62,7 +64,7 @@ class Lab:
         # -fbdir keeps the screen's pixels in a file this test can read.
         self.fbdir = tempfile.mkdtemp(prefix="pinball-lab-fb-")
         xvfb = subprocess.Popen(
-            ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x900x24", "-nolisten", "tcp",
+            ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x1000x24", "-nolisten", "tcp",
              "-fbdir", self.fbdir],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -93,6 +95,10 @@ class Lab:
         for name in ("save", "replay", "forget", "restore"):
             at = self.expect(r"button %s x=(\d+) y=(\d+)" % name)
             self.buttons[name] = (int(at.group(1)), int(at.group(2)))
+        box = self.expect(r"field kick x=(\d+) y=(\d+) w=(\d+) h=(\d+)")
+        self.kick_box = tuple(int(g) for g in box.groups())
+        at = self.expect(r"button resetkicks x=(\d+) y=(\d+)")
+        self.buttons["resetkicks"] = (int(at.group(1)), int(at.group(2)))
 
     def _pump(self, stream):
         for line in stream:
@@ -165,6 +171,13 @@ class Lab:
                 raise Failure("the button that puts the ringed bumper back never appeared")
             self.buttons[name] = (int(traced[-1].group(1)), int(traced[-1].group(2)))
         self.xdo("mousemove", *self.buttons[name])
+        time.sleep(0.05)
+        self.xdo("click", 1)
+
+    def nudge(self, sign):
+        """Presses the + or - button at the right-hand end of the Kick box."""
+        x, y, w, h = self.kick_box
+        self.xdo("mousemove", x + w - (h // 2 if sign == "+" else h + h // 2), y + h // 2)
         time.sleep(0.05)
         self.xdo("click", 1)
 
@@ -268,6 +281,13 @@ def move_ball_keeping_shot(lab, start, end, shot, grip=(0, 0)):
 
 def is_handle_orange(rgb):
     return rgb[0] > 200 and 130 < rgb[1] < 220 and rgb[2] < 110
+
+
+def is_corner_amber(rgb):
+    """The selected bumper's corners, softened edge pixels included, but not
+    the paler yellow of a preview hit mark, which can sit on the same spot."""
+    r, g, b = rgb
+    return r > 180 and 0.62 * r < g < 0.79 * r and b < 0.22 * r
 
 
 def is_preview_yellow(rgb):
@@ -382,6 +402,121 @@ def ring_share(screen, lab, bumper):
     spots = [(cx + reach * math.cos(math.radians(d)), cy + reach * math.sin(math.radians(d)))
              for d in range(0, 360, 10)]
     return white_share(screen, spots)
+
+
+def corners_share(screen, lab, bumper):
+    """How much of the selected bumper's mark, four orange corner arcs, is
+    drawn around a bumper's centre."""
+    cx, cy = lab.to_screen(*bumper)
+    reach = (BUMPER_RADIUS + SELECT_GAP) * lab.scale
+    found = total = 0
+    for corner in (45, 135, 225, 315):
+        for off in range(-20, 21, 5):
+            angle = math.radians(corner + off)
+            px, py = round(cx + reach * math.cos(angle)), round(cy + reach * math.sin(angle))
+            near_by = [screen.rgb(px + dx, py + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)]
+            found += any(is_corner_amber(rgb) for rgb in near_by)
+            total += 1
+    return found / total
+
+
+def click_bumper(lab, at, wobble=(0, 0)):
+    """Clicks the bumper at table position `at`, the pointer straying `wobble`
+    px while the button is down. Returns what that selected and what the
+    panel's Kick box then reads: (bumper, kick, text in the box)."""
+    lab.move(*at)
+    lab.xdo("mousedown", 1)
+    if wobble != (0, 0):
+        lab.xdo("mousemove_relative", *wobble)
+        time.sleep(0.02)
+    lab.xdo("mouseup", 1)
+    found = lab.expect(r"select bumper=(\d+) kick=(\S+) field=(\S*)")
+    return int(found.group(1)), float(found.group(2)), found.group(3)
+
+
+def bumper_speeds(lab):
+    """What the panel says under the Kick box, as it stands: the hint shown
+    while there is no shot to speak of, or else {shot's name: (kick the
+    selected bumper had for it, how the ball came off that bumper)}."""
+    lab.drain()
+    said = [line[5:].replace("\u00a0", " ") for line in lab.log if line.startswith("note ")]
+    if not said:
+        raise Failure("the panel never said anything under the Kick box")
+    rows = [re.fullmatch(r"(\w+), kick (\S+): (.*)", row) for row in said[-1].split("|")]
+    if None in rows:
+        return said[-1]
+    return {row.group(1): (row.group(2), row.group(3)) for row in rows}
+
+
+def kick_drift(lab):
+    """What the panel says beside the Kick box, as it stands: the saved shot's
+    kick for the selected bumper and how far the box's kick is from it, as
+    (kick, drift), or None when it says nothing there."""
+    lab.drain()
+    said = [line[6:] for line in lab.log if line.startswith("drift ")]
+    if not said:
+        raise Failure("the panel never said anything beside the Kick box")
+    if said[-1] == "none":
+        return None
+    found = re.fullmatch(r"saved (\S+) (\S+)", said[-1])
+    if not found:
+        raise Failure("beside the Kick box the panel says %r" % said[-1])
+    return found.group(1), found.group(2).replace("\u2212", "-").replace("\u00b1", "+-")
+
+
+def drifted(lab):
+    """Which bumpers have a kick other than the one they had for the saved
+    shot, as the app has it: {bumper: how far its kick is from that}."""
+    lab.drain()
+    said = [line[8:] for line in lab.log if line.startswith("drifted ")]
+    if not said:
+        raise Failure("the app never said which bumpers' kicks have drifted")
+    if said[-1] == "none":
+        return {}
+    return {int(index): float(by) for index, by in (item.split(":") for item in said[-1].split())}
+
+
+def badge_share(screen, lab, bumper):
+    """How much of the middle of a bumper is covered by the dark badge that
+    gives its kick's drift from the saved shot; the bare cap there is light."""
+    cx, cy = lab.to_screen(*bumper)
+    middle = [screen.rgb(cx + dx, cy + dy) for dy in range(-4, 5) for dx in range(-9, 10)]
+    return sum(max(rgb) < 90 for rgb in middle) / len(middle)
+
+
+def check_badges(lab, bumpers, expected, when):
+    """Fails unless exactly the bumpers in `expected`, {bumper: drift}, are the
+    ones the app holds to have drifted and the ones badged on the table."""
+    found = drifted(lab)
+    if found != expected:
+        raise Failure("%s, the bumpers drifted from the saved shot are %s, expected %s"
+                      % (when, found, expected))
+    lab.move(340, 580)
+    screen = lab.screen()
+    for index, at in bumpers.items():
+        share = badge_share(screen, lab, at)
+        if index in expected and share < 0.35:
+            raise Failure("%s, bumper %d wears no badge for its drift" % (when, index))
+        if index not in expected and share > 0.05:
+            raise Failure("%s, bumper %d wears a badge though its kick has not drifted"
+                          % (when, index))
+
+
+def kick_set(lab, index, expected):
+    """Waits for a bumper's kick to change, and checks what it changed to."""
+    near(lab.expect(r"kick bumper=%d kick=(\S+)" % index), (expected,), tolerance=0)
+
+
+def replayed_at_once(lab, bumpers):
+    """Waits for the replay that a change of kick sets off while a shot is
+    saved, which is over as soon as it has begun. Returns where its trace
+    starts in the log, what it did, as (points, marks, hits, seconds), and how
+    many points the line of the shot before it has."""
+    lab.expect(r"replay saved=\d+ at-once")
+    replayed = len(lab.log)
+    lab.expect(r"launch .*")
+    drawn = play_out(lab, bumpers, replayed)
+    return replayed, (drawn[0], drawn[2], lab.hit_points, lab.shot_time), drawn[1]
 
 
 def traced_parting(lab, since):
@@ -674,6 +809,424 @@ def run(lab):
     near(lab.expect(r"aim angle=(\S+) speed=(\S+)"), (0, 1000), tolerance=30)
 
     replay(lab)
+    kick(lab)
+
+    # Nothing done in the panel made it wider or narrower: the table is still
+    # the size, and in the place, it had at the start.
+    lab.drain()
+    views = [line for line in lab.log if line.startswith("view ")]
+    if len(views) != 1:
+        raise Failure("the table changed size or place during the run: %s" % views)
+
+
+def kick(lab):
+    """Select a bumper, read its kick in the panel, type and nudge another, and
+    replay the saved shot to see what that did to its path."""
+    # The stock table and shot again, saved, with no bumper selected: none
+    # wears the orange corners, and the Kick box takes no nudge.
+    began = len(lab.log)
+    lab.click("restore")
+    lab.expect(r"restore")
+    bumpers = {0: (116.0, 165.0), 1: (208.0, 175.0), 2: (160.0, 245.0)}
+    stock = preview_hits(lab, bumpers)
+    lab.move(180, 420)
+    lab.xdo("click", 1)
+    lab.expect(r"select none")
+    lab.xdo("key", "space")
+    lab.expect(r"launch .*")
+    saved = play_out(lab, bumpers)
+    saved = (saved[0], saved[2], lab.hit_points, lab.shot_time)
+    saved_hits = lab.hit_points
+    lab.xdo("key", "s")
+    lab.expect(r"save .*")
+    lab.nudge("+")
+    lab.click("resetkicks")
+    lab.move(340, 580)
+    screen = lab.screen()
+    if max(corners_share(screen, lab, at) for at in bumpers.values()) > 0.1:
+        raise Failure("a bumper is marked as selected before any was clicked")
+    check_badges(lab, bumpers, {}, "with no kick changed since the shot was saved")
+    if any(line.startswith("kicks-reset") for line in lab.log[began:]):
+        raise Failure("Reset kicks did something with no kick drifted from the saved shot")
+    if kick_drift(lab) is not None:
+        raise Failure("the panel gives a saved kick beside the box with no bumper selected")
+
+    # A click selects a bumper, even with a hand unsteady enough to move the
+    # pointer a little: the bumper stays put, gets the orange corners, and its
+    # kick, the stock one, is in the panel's Kick box.
+    picked = click_bumper(lab, bumpers[1], wobble=(2, 1))
+    if picked != (1, 700.0, "700"):
+        raise Failure("clicking bumper 1 selected %s, expected (1, 700.0, '700')" % (picked,))
+    lab.xdo("key", "slash")
+    if lab.expect(r"(bumper|flipper) .*").group(1) == "bumper":
+        raise Failure("a click on a bumper moved it")
+    lab.expect(r"flipper right down")
+    lab.move(340, 580)
+    screen = lab.screen()
+    if corners_share(screen, lab, bumpers[1]) < 0.6:
+        raise Failure("the clicked bumper is not marked as selected")
+    if max(corners_share(screen, lab, bumpers[0]), corners_share(screen, lab, bumpers[2])) > 0.1:
+        raise Failure("a bumper that was not clicked is marked as selected")
+    if kick_drift(lab) != ("700", "+-0"):
+        raise Failure("beside the box of a bumper not yet touched the panel says %s"
+                      % (kick_drift(lab),))
+    lab.screenshot("17-bumper-selected")
+
+    # Type a number: the box has the keyboard with its number marked, so the
+    # digits replace it. The preview still strikes that bumper first, on the
+    # same spot, and goes another way from there.
+    lab.xdo("key", "9", "0", "0", "Return")
+    kick_set(lab, 1, 900)
+    kicked = preview_hits(lab, bumpers)
+    if kicked[:1] != stock[:1] or kicked == stock:
+        raise Failure("a kick of 900 on the first bumper struck left the preview's hits at %s, "
+                      "they were %s" % (kicked, stock))
+
+    # That replayed the saved shot at once, with nothing more pressed: the
+    # replay is over already. It ran along the green line as far as that
+    # bumper, struck it on the same spot, and was thrown off another way. The
+    # diamond marks the spot and the bumper is ringed, still wearing its
+    # corners. The saved shot, the latest until now, is the shot before.
+    replayed, typed, before = replayed_at_once(lab, bumpers)
+    if before != saved[0]:
+        raise Failure("the replay set off by typing a kick left a shot before of %d points, "
+                      "expected the saved shot's %d" % (before, saved[0]))
+    if typed[2][:1] != saved_hits[:1] or typed[2][1:] == saved_hits[1:]:
+        raise Failure("with more kick on its first bumper the replay's hits were %s, the saved "
+                      "shot's %s" % (typed[2], saved_hits))
+    parted = traced_parting(lab, replayed)
+    if parted != (saved_hits[0][0], saved_hits[0][1], 1, "alike"):
+        raise Failure("the replay parted from the saved line at %s, expected where both struck "
+                      "bumper 1, %s" % (parted, saved_hits[0]))
+    read_tags(lab)
+    lab.move(340, 580)
+    screen = lab.screen()
+    if diamond_share(screen, lab, saved_hits[0]) < 0.6:
+        raise Failure("no diamond marks where the bumper's kick took the replay off the saved line")
+    if ring_share(screen, lab, bumpers[1]) < 0.6:
+        raise Failure("the bumper whose kick changed the shot is not ringed")
+    if max(ring_share(screen, lab, bumpers[0]), ring_share(screen, lab, bumpers[2])) > 0.3:
+        raise Failure("a bumper whose kick did not change is ringed")
+    if corners_share(screen, lab, bumpers[1]) < 0.6:
+        raise Failure("the selected bumper lost its corners when it was ringed")
+    lab.screenshot("18-kick-replayed")
+
+    # Under the Kick box, the panel gives the speed the ball came off the
+    # selected bumper at in each of the two shots, beside the kick it had.
+    speeds = bumper_speeds(lab)
+    if speeds != {"Saved": ("700", "off at 700 (hit 1)"), "Replay": ("900", "off at 900 (hit 1)")}:
+        raise Failure("after a replay with a kick of 900, the panel says %s" % (speeds,))
+
+    # Beside the box is the saved shot's kick and how far the box is from it,
+    # and the bumper wears that drift on the table.
+    if kick_drift(lab) != ("700", "+200"):
+        raise Failure("with a kick of 900 against the saved shot's 700, the panel says %s "
+                      "beside the box" % (kick_drift(lab),))
+    check_badges(lab, bumpers, {1: 200.0}, "with a kick of 900 on bumper 1")
+
+    # P plays the same replay live, ball and all: it goes exactly as the one
+    # played at once did, which becomes the shot before.
+    lab.xdo("key", "p")
+    lab.expect(r"replay saved=\d+")
+    replayed = len(lab.log)
+    lab.expect(r"launch .*")
+    time.sleep(0.3)
+    lab.xdo("key", "slash")
+    if lab.expect(r"(end|flipper) .*").group(1) == "end":
+        raise Failure("a replay asked for with P was over at once instead of being played live")
+    lab.expect(r"flipper right down")
+    live = play_out(lab, bumpers, replayed)
+    if (live[0], live[2], lab.hit_points, lab.shot_time) != typed or live[1] != typed[0]:
+        raise Failure("the replay played live did not go as the one played at once")
+
+    # Nudge it up and down: with the Up and Down keys in the box, then with
+    # the box's + and - buttons. Every nudge replays at once. The first of
+    # those replays makes the live one the shot before; the rest take each
+    # other's place, so the shot before stays what it is.
+    steady = None
+    for press, expected in (("Up", 910), ("Up", 920), ("Down", 910), ("+", 920), ("+", 930),
+                            ("-", 920)):
+        if press in "+-":
+            lab.nudge(press)
+        else:
+            lab.xdo("key", press)
+        kick_set(lab, 1, expected)
+        replayed, nudged, before = replayed_at_once(lab, bumpers)
+        if before != typed[0]:
+            raise Failure("after a nudge to %d the shot before has %d points, expected the %d of "
+                          "the replay played before the nudging" % (expected, before, typed[0]))
+        if traced_parting(lab, replayed) != parted:
+            raise Failure("the replay after a nudge to %d did not part at the nudged bumper"
+                          % expected)
+        steady = steady or nudged
+    if nudged == steady:
+        raise Failure("nudging the kick from 910 to 920 left the replay as it was")
+    speeds = bumper_speeds(lab)
+    if speeds.get("Replay") != ("920", "off at 920 (hit 1)"):
+        raise Failure("after nudging the kick to 920, the panel says %s" % (speeds,))
+
+    # Hold the Up key down: the kick climbs one nudge at a time, and every
+    # nudge has its own replay, played to its end before the next nudge, so the
+    # blue line follows the kick while the key is held. The shot before is
+    # still the one from before the nudging.
+    lab.move(340, 580)
+    lab.drain()
+    held = len(lab.log)
+    lab.xdo("keydown", "Up")
+    time.sleep(1.5)
+    lab.screenshot("19-kick-held")
+    lab.xdo("keyup", "Up")
+    lab.drain()
+    events = [line for line in lab.log[held:] if re.match(r"(kick|replay|end|lines) ", line)]
+    kicks = [int(line.split("=")[-1]) for line in events if line.startswith("kick ")]
+    if len(kicks) < 5 or kicks != list(range(930, 930 + 10 * len(kicks), 10)):
+        raise Failure("holding Up took the kick through %s, expected 930, 940 and on" % kicks)
+    steps = [line.split()[0] for line in events if not line.startswith("lines ")]
+    if steps != ["kick", "replay", "end"] * len(kicks):
+        raise Failure("while Up was held the kicks and replays came as %s, expected each kick "
+                      "followed by a whole replay" % steps)
+    ends = [line for line in events if line.startswith("end ")]
+    if any(not line.startswith("end drained ") for line in ends) or len(set(ends)) < 3:
+        raise Failure("while Up was held the replays ended as %s, expected a different shot "
+                      "played out for most kicks" % ends)
+    last = re.fullmatch(r"lines latest=\d+ before=(\d+) .*", events[-1])
+    if not last or int(last.group(1)) != typed[0]:
+        raise Failure("after holding Up the lines on the table are %r, expected a shot before "
+                      "of %d points" % (events[-1], typed[0]))
+    speeds = bumper_speeds(lab)
+    if speeds.get("Replay") != (str(kicks[-1]), "off at %d (hit 1)" % kicks[-1]):
+        raise Failure("after holding Up to a kick of %d, the panel says %s" % (kicks[-1], speeds))
+
+    # The drift beside the box kept step with the held key: one line for every
+    # nudge, each 10 further from the saved shot's kick than the last.
+    drifts = [line[6:] for line in lab.log[held:] if line.startswith("drift ")]
+    if drifts != ["saved 700 +%d" % (kick - 700) for kick in kicks]:
+        raise Failure("while Up was held through %s the panel said %s beside the box"
+                      % (kicks, drifts))
+
+    # A nudge while a replay is in the air starts it over, played at once.
+    lab.xdo("key", "p")
+    lab.expect(r"replay saved=\d+")
+    lab.expect(r"launch .*")
+    lab.xdo("key", "Down")
+    kick_set(lab, 1, kicks[-1] - 10)
+    if not lab.expect(r"(end \S+|replay) .*").group(0).startswith("end stopped"):
+        raise Failure("a nudge during a replay did not stop that replay first")
+    replayed_at_once(lab, bumpers)
+
+    # A nudge while a shot launched with Space is in the air changes the kick
+    # for that shot and leaves it to run: no replay cuts it short.
+    lab.xdo("key", "space")
+    lab.expect(r"launch .*")
+    lab.xdo("key", "Down")
+    kick_set(lab, 1, kicks[-1] - 20)
+    cut = lab.expect(r"(replay .*|end \S+ .*)", 12).group(0)
+    if not cut.startswith("end drained"):
+        raise Failure("a nudge during a launched shot was followed by %r, expected the shot to "
+                      "play out" % cut)
+    lines(lab)
+
+    # A number past what a bumper can do is held to the limit, and the box
+    # shows what was kept.
+    lab.xdo("key", "ctrl+a")
+    lab.xdo("key", "9", "9", "9", "9", "Return")
+    kick_set(lab, 1, 2500)
+    replayed_at_once(lab, bumpers)
+    picked = click_bumper(lab, bumpers[1])
+    if picked != (1, 2500.0, "2500"):
+        raise Failure("after typing 9999 the selected bumper reads %s" % (picked,))
+
+    # A number typed and not entered still counts for the next shot, which is
+    # then the only one it sets off: P plays its replay live. Less kick than
+    # the saved shot had parts the two at the same bumper.
+    lab.xdo("key", "6", "0", "0")
+    lab.xdo("key", "p")
+    kick_set(lab, 1, 600)
+    if lab.expect(r"replay saved=\d+( at-once)?").group(1):
+        raise Failure("a kick taken in by P set off a replay of its own")
+    replayed = len(lab.log)
+    lab.expect(r"launch .*")
+    play_out(lab, bumpers, replayed)
+    if any(line.startswith("replay ") for line in lab.log[replayed:]):
+        raise Failure("a kick taken in by P set off a second replay")
+    parted = traced_parting(lab, replayed)
+    if parted != (saved_hits[0][0], saved_hits[0][1], 1, "alike"):
+        raise Failure("with less kick the replay parted at %s, expected where both struck "
+                      "bumper 1, %s" % (parted, saved_hits[0]))
+    read_tags(lab)
+    if kick_drift(lab) != ("700", "-100"):
+        raise Failure("with a kick of 600 against the saved shot's 700, the panel says %s "
+                      "beside the box" % (kick_drift(lab),))
+    lab.screenshot("20-kick-lowered")
+
+    # One press gives the ringed bumper the kick it had for the saved shot and
+    # replays: the replay runs the whole green line again, which also shows
+    # that no click moved a bumper.
+    lab.click("putback")
+    back = lab.expect(r"putback bumper=(\d+) (\S+)(?: .*)?")
+    if (back.group(1), back.group(2)) != ("1", "kick=700"):
+        raise Failure("%s, expected bumper 1 back at a kick of 700" % back.group(0))
+    lab.expect(r"replay saved=\d+")
+    replayed = len(lab.log)
+    lab.expect(r"launch .*")
+    again = play_out(lab, bumpers, replayed)
+    if (again[0], again[2], lab.hit_points, lab.shot_time) != saved:
+        raise Failure("with the kick put back, the replay did not take the saved path")
+    if traced_parting(lab, replayed) is not None:
+        raise Failure("with the kick put back, the replay still left the saved line")
+    picked = click_bumper(lab, bumpers[1])
+    if picked != (1, 700.0, "700"):
+        raise Failure("after its kick was put back the bumper reads %s" % (picked,))
+    if kick_drift(lab) != ("700", "+-0"):
+        raise Failure("after its kick was put back the panel says %s beside the box"
+                      % (kick_drift(lab),))
+
+    # A changed kick need not change the path: a ball that bounces off faster
+    # than either kick comes off at the same speed. Save a shot with no kick at
+    # all on that bumper, give it half the speed the ball came off at, and
+    # replay: the replay stays on the green line, and the panel shows why, the
+    # same speed off the bumper under two different kicks.
+    lab.xdo("key", "0", "Return")
+    kick_set(lab, 1, 0)
+    replayed_at_once(lab, bumpers)
+    lab.xdo("key", "space")
+    lab.expect(r"launch .*")
+    bounced = play_out(lab, bumpers)
+    bounced = (bounced[0], bounced[2], lab.hit_points, lab.shot_time)
+    lab.xdo("key", "s")
+    lab.expect(r"save .*")
+    speeds = bumper_speeds(lab)
+    if isinstance(speeds, str) or set(speeds) != {"Saved"} or speeds["Saved"][0] != "0":
+        raise Failure("after saving a shot with no kick on bumper 1, the panel says %s" % (speeds,))
+    came_off = re.fullmatch(r"off at (\S+) \(hit 1\).*", speeds["Saved"][1])
+    if not came_off:
+        raise Failure("the panel gives no speed for the saved shot's first hit: %s" % (speeds,))
+    if float(came_off.group(1)) < 10:
+        raise Failure("test setup: the ball came off bumper 1 at only %s mm/s" % came_off.group(1))
+    lower = str(int(float(came_off.group(1)) / 2))
+    lab.xdo("key", "ctrl+a")
+    lab.xdo("key", *lower)
+    lab.xdo("key", "p")
+    kick_set(lab, 1, int(lower))
+    lab.expect(r"replay saved=\d+")
+    replayed = len(lab.log)
+    lab.expect(r"launch .*")
+    again = play_out(lab, bumpers, replayed)
+    if (again[0], again[2], lab.hit_points, lab.shot_time) != bounced:
+        raise Failure("a kick below the speed the ball bounces off at changed the replay")
+    if traced_parting(lab, replayed) is not None:
+        raise Failure("a kick below the speed the ball bounces off at parted the replay")
+    read_tags(lab)
+    if kick_drift(lab) != ("0", "+" + lower):
+        raise Failure("with a kick of %s against the saved shot's 0, the panel says %s beside "
+                      "the box" % (lower, kick_drift(lab)))
+    after = bumper_speeds(lab)
+    if after != {"Saved": speeds["Saved"], "Replay": (lower, speeds["Saved"][1])}:
+        raise Failure("with a kick of %s that changed nothing, the panel says %s; for the saved "
+                      "shot alone it said %s" % (lower, after, speeds))
+    lab.screenshot("21-kick-no-change")
+    lab.xdo("key", "ctrl+a")
+    lab.xdo("key", "7", "0", "0", "Return")
+    kick_set(lab, 1, 700)
+    replayed_at_once(lab, bumpers)
+
+    # Each bumper keeps a kick of its own: the box shows the kick of whichever
+    # is selected, and the corners go with the selection. The speeds under the
+    # box are the selected bumper's too.
+    picked = click_bumper(lab, bumpers[0])
+    if picked != (0, 700.0, "700"):
+        raise Failure("clicking bumper 0 selected %s" % (picked,))
+    speeds = bumper_speeds(lab)
+    if speeds["Saved"][0] != "700" or speeds["Saved"][1] == after["Saved"][1]:
+        raise Failure("with bumper 0 selected the panel still says %s" % (speeds,))
+    lab.xdo("key", "1", "2", "0", "0", "Return")
+    kick_set(lab, 0, 1200)
+    replayed_at_once(lab, bumpers)
+    there, drift = click_bumper(lab, bumpers[1]), kick_drift(lab)
+    back = click_bumper(lab, bumpers[0])
+    if (there, back) != ((1, 700.0, "700"), (0, 1200.0, "1200")):
+        raise Failure("after giving bumper 0 a kick of 1200, bumper 1 reads %s and bumper 0 %s"
+                      % (there, back))
+    if (drift, kick_drift(lab)) != (("0", "+700"), ("700", "+500")):
+        raise Failure("beside the box the panel says %s for bumper 1 and %s for bumper 0"
+                      % (drift, kick_drift(lab)))
+    lab.move(340, 580)
+    screen = lab.screen()
+    if corners_share(screen, lab, bumpers[0]) < 0.6 or corners_share(screen, lab, bumpers[1]) > 0.1:
+        raise Failure("the corners did not move to the bumper selected last")
+
+    # Two bumpers now kick otherwise than they did for the saved shot. Each of
+    # the two, and not the third, wears its drift on the table.
+    check_badges(lab, bumpers, {0: 500.0, 1: 700.0}, "with the kick changed on bumpers 0 and 1")
+    lab.screenshot("22-two-drifted")
+
+    # Reset kicks gives both the saved shot's kick in one press and replays at
+    # once: the replay runs the whole green line, the badges go, and each
+    # bumper's box reads its saved kick again.
+    lab.click("resetkicks")
+    near(lab.expect(r"kicks-reset n=(\d+)"), (2,), tolerance=0)
+    replayed, reset, _ = replayed_at_once(lab, bumpers)
+    if reset != bounced or traced_parting(lab, replayed) is not None:
+        raise Failure("with every kick reset, the replay did not take the saved path")
+    check_badges(lab, bumpers, {}, "after Reset kicks")
+    if kick_drift(lab) != ("700", "+-0"):
+        raise Failure("after Reset kicks the panel says %s beside the box" % (kick_drift(lab),))
+
+    # The keyboard is still in the Kick box of the bumper selected: Up nudges
+    # that one alone away from the saved shot again.
+    lab.xdo("key", "Up")
+    kick_set(lab, 0, 710)
+    replayed_at_once(lab, bumpers)
+    check_badges(lab, bumpers, {0: 10.0}, "after one nudge on bumper 0")
+    there, back = click_bumper(lab, bumpers[1]), click_bumper(lab, bumpers[0])
+    if (there, back) != ((1, 0.0, "0"), (0, 710.0, "710")):
+        raise Failure("after Reset kicks and a nudge on bumper 0, bumper 1 reads %s and bumper "
+                      "0 %s" % (there, back))
+
+    # Dragging a bumper selects it too, and it takes its kick and its corners
+    # along.
+    old = bumpers[2]
+    lab.drag(old, (60, 330))
+    picked = lab.expect(r"select bumper=(\d+) kick=(\S+) field=(\S*)").groups()
+    if picked != ("2", "700", "700"):
+        raise Failure("dragging bumper 2 selected %s" % (picked,))
+    moved = lab.expect(r"bumper index=2 x=(\S+) y=(\S+)")
+    near(moved, (60, 330))
+    bumpers[2] = (float(moved.group(1)), float(moved.group(2)))
+    lab.xdo("key", "8", "0", "0", "Return")
+    kick_set(lab, 2, 800)
+    replayed_at_once(lab, bumpers)
+    lab.move(340, 580)
+    screen = lab.screen()
+    if corners_share(screen, lab, bumpers[2]) < 0.6 or corners_share(screen, lab, old) > 0.1:
+        raise Failure("the corners did not follow the dragged bumper")
+    lab.screenshot("23-kick-per-bumper")
+
+    # A click on the bare table lets go of the bumper: no corners, and the
+    # Kick box no longer answers the keys.
+    lab.move(180, 420)
+    lab.xdo("click", 1)
+    lab.expect(r"select none")
+    lab.xdo("key", "Up")
+    lab.nudge("+")
+    lab.move(340, 580)
+    lab.xdo("key", "slash")
+    if lab.expect(r"(kick|flipper) .*").group(1) == "kick":
+        raise Failure("a kick changed with no bumper selected")
+    lab.expect(r"flipper right down")
+    if max(corners_share(lab.screen(), lab, at) for at in bumpers.values()) > 0.1:
+        raise Failure("a bumper is still marked as selected after a click on the bare table")
+    if not isinstance(bumper_speeds(lab), str) or kick_drift(lab) is not None:
+        raise Failure("the panel still gives a bumper's speeds or saved kick with no bumper "
+                      "selected")
+
+    # Restore table gives every bumper the fixture's kick again.
+    lab.click("restore")
+    lab.expect(r"restore")
+    for index, at in ((0, (116.0, 165.0)), (1, (208.0, 175.0)), (2, (160.0, 245.0))):
+        picked = click_bumper(lab, at)
+        if picked != (index, 700.0, "700"):
+            raise Failure("after Restore table, bumper %d reads %s" % (index, picked))
 
 
 def replay(lab):

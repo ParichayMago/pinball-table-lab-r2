@@ -24,6 +24,7 @@ typedef struct {
     int number;  /* 1 for the shot's first hit, 2 for the next, ... */
     int bumper;  /* index into the table's bumpers */
     int vertex;  /* index of this hit's point on the line */
+    double off;  /* mm/s: how fast the bumper threw the ball off */
 } LineHit;
 
 typedef struct {
@@ -87,13 +88,19 @@ void shotline_record(ShotLine *line, const Sim *sim);
  * last, that point. Returns false when the line is empty. */
 bool shotline_at(const ShotLine *line, long step, Point *out);
 
-typedef enum { STRUCK_NEITHER, STRUCK_FIRST, STRUCK_SECOND, STRUCK_BOTH } Struck;
+typedef enum {
+    STRUCK_NEITHER,
+    STRUCK_FIRST,
+    STRUCK_SECOND,
+    STRUCK_BOTH,   /* each on a spot of its own */
+    STRUCK_ALIKE   /* both on the same spot, and it threw them off at different speeds */
+} Struck;
 
 /* Where one shot leaves the path of another that began the same way. */
 typedef struct {
     Point at;       /* the spot: where a bumper was struck by one of them and not,
-                     * or not in the same way, by the other; failing that, the
-                     * last point both lines share */
+                     * or not in the same way, by the other, or threw the two off
+                     * differently; failing that, the last point both lines share */
     long step;      /* steps after launch */
     int bumper;     /* that bumper's index, or -1 when no bumper was struck there */
     Struck struck;  /* which of the two shots struck it */

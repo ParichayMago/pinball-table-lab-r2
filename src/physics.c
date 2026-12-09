@@ -8,7 +8,6 @@
 
 #define WALL_RESTITUTION 0.55
 #define BUMPER_RESTITUTION 0.9
-#define BUMPER_KICK 700.0         /* least speed a bumper throws the ball off at */
 #define FLIPPER_RESTITUTION 0.4
 #define FLIPPER_UP_SPEED 24.0     /* rad/s */
 #define FLIPPER_DOWN_SPEED 14.0
@@ -123,12 +122,13 @@ static void collide_bumpers(Sim *sim)
         if (vn >= 0)
             continue;
         double out = -BUMPER_RESTITUTION * vn;
-        if (out < BUMPER_KICK)
-            out = BUMPER_KICK;
+        if (out < b->kick)
+            out = b->kick;
         sim->vx += (out - vn) * nx;
         sim->vy += (out - vn) * ny;
         sim->hits++;
         sim->hit_step[i] = sim->steps;
+        sim->hit_speed[i] = out;
     }
 }
 

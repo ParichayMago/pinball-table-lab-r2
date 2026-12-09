@@ -18,6 +18,7 @@ typedef struct {
     long steps;                 /* steps since launch */
     int hits;                   /* bumper hits since launch */
     long hit_step[MAX_BUMPERS]; /* step of each bumper's latest hit, -1 if none */
+    double hit_speed[MAX_BUMPERS]; /* how fast it threw the ball off in that hit */
     bool pressed[MAX_FLIPPERS];
     double lift[MAX_FLIPPERS];  /* radians above rest, 0..FLIPPER_SWING */
     double omega[MAX_FLIPPERS]; /* signed angular velocity during this step */

@@ -15,8 +15,12 @@
 
 #define SHOT_MAX_SPEED 2500.0              /* mm/s */
 
+#define BUMPER_DEFAULT_KICK 700.0          /* mm/s; a bumper whose kick the fixture leaves out */
+#define BUMPER_MAX_KICK 2500.0
+
 typedef struct {
     double x, y, r;
+    double kick;        /* mm/s: the least speed it throws the ball off at; 0 only bounces it */
 } Bumper;
 
 typedef struct {
@@ -57,5 +61,9 @@ void shot_velocity(const Shot *shot, double *vx, double *vy);
  * Returns false and leaves the table unchanged when no free spot is nearby. */
 bool table_place_ball(Table *t, double x, double y);
 bool table_place_bumper(Table *t, int index, double x, double y);
+
+/* Sets a bumper's kick, to the nearest value from 0 to BUMPER_MAX_KICK. Returns
+ * false and leaves the table unchanged for no such bumper or no such number. */
+bool table_set_bumper_kick(Table *t, int index, double kick);
 
 #endif

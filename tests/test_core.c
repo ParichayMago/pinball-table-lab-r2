@@ -74,6 +74,8 @@ static void test_loads_fixture(void)
     CHECK(t.ball_x == 325 && t.ball_y == 540 && t.ball_r == 8);
     CHECK(t.n_bumpers == 3);
     CHECK(t.bumpers[2].x == 160 && t.bumpers[2].y == 245 && t.bumpers[2].r == 22);
+    for (int i = 0; i < t.n_bumpers; i++)
+        CHECK(t.bumpers[i].kick == BUMPER_DEFAULT_KICK);
     CHECK(t.n_flippers == 2);
     CHECK(flipper_is_left(&t.flippers[0]) && !flipper_is_left(&t.flippers[1]));
 
@@ -89,6 +91,34 @@ static void test_loads_fixture(void)
         CHECK(f->py + dy * f->length < f->py);
         CHECK(fabs(f->px + dx * f->length - 180) < fabs(f->px - 180));
     }
+}
+
+#define BARE_TABLE \
+    "\"width\": 360, \"height\": 600, \"ball\": {\"x\": 50, \"y\": 50, \"radius\": 8}"
+
+static void test_loads_bumper_kicks(void)
+{
+    /* A bumper may name its own kick after its radius; the others get the
+     * stock one. */
+    Table t;
+    char err[256] = "";
+    CHECK(load_text("{" BARE_TABLE ", \"bumpers\": [[100, 200, 22, 1250.5], [200, 200, 22],"
+                    " [300, 200, 22, 0]]}",
+                    &t, err, sizeof err));
+    CHECK(t.n_bumpers == 3);
+    CHECK(t.bumpers[0].kick == 1250.5 && t.bumpers[0].r == 22);
+    CHECK(t.bumpers[1].kick == BUMPER_DEFAULT_KICK);
+    CHECK(t.bumpers[2].kick == 0);
+
+    /* Set from the window, a kick stays within what a bumper can do. */
+    CHECK(table_set_bumper_kick(&t, 1, 940) && t.bumpers[1].kick == 940);
+    CHECK(table_set_bumper_kick(&t, 1, 1e9) && t.bumpers[1].kick == BUMPER_MAX_KICK);
+    CHECK(table_set_bumper_kick(&t, 1, -3) && t.bumpers[1].kick == 0);
+    CHECK(t.bumpers[0].kick == 1250.5 && t.bumpers[2].kick == 0);
+    Table before = t;
+    CHECK(!table_set_bumper_kick(&t, 3, 500) && !table_set_bumper_kick(&t, -1, 500));
+    CHECK(!table_set_bumper_kick(&t, 1, NAN));
+    CHECK(memcmp(&t, &before, sizeof t) == 0);
 }
 
 static void test_rejects_bad_fixtures(void)
@@ -108,6 +138,11 @@ static void test_rejects_bad_fixtures(void)
         {"{\"width\": 360, \"height\": 600, \"ball\": {\"x\": 50, \"y\": 50, \"radius\": 8},"
          " \"bumpers\": [[1, 2, 3], [4, 5]]}",
          "bumpers[1]"},
+        {"{" BARE_TABLE ", \"bumpers\": [[1, 2, 3, 700, 5]]}", "bumpers[0]"},
+        {"{" BARE_TABLE ", \"bumpers\": [[1, 2, 3, \"hard\"]]}", "bumpers[0]"},
+        {"{" BARE_TABLE ", \"bumpers\": [[1, 2, 3], [1, 2, 3, -1]]}",
+         "bumpers[1] must have a kick"},
+        {"{" BARE_TABLE ", \"bumpers\": [[1, 2, 3, 2501]]}", "bumpers[0] must have a kick"},
         {"{\"width\": 360, \"height\": 600, \"ball\": {\"x\": 50, \"y\": 50, \"radius\": 8},"
          " \"flippers\": [{\"pivot\": [1, 2], \"tip\": [1, 2]}]}",
          "flippers[0]"},
@@ -204,7 +239,7 @@ static void test_bumper_kicks(void)
 {
     Table t = empty_table();
     t.n_bumpers = 1;
-    t.bumpers[0] = (Bumper){180, 150, 22};
+    t.bumpers[0] = (Bumper){180, 150, 22, BUMPER_DEFAULT_KICK};
     t.shot = (Shot){0, 700};
     Sim sim;
     sim_init(&sim, &t);
@@ -216,6 +251,73 @@ static void test_bumper_kicks(void)
     /* It arrives slowly, having climbed 120 mm, and leaves at kick speed. */
     CHECK(sim.vy >= 690);
     CHECK_NEAR(hypot(sim.x - 180, sim.y - 150), 30, 1e-6);
+}
+
+/* A ball sent straight up at `speed` from 120 mm below a lone bumper with the
+ * given kick: how fast it comes back down off it. */
+static double thrown_off(double kick, double speed)
+{
+    Table t = empty_table();
+    t.n_bumpers = 1;
+    t.bumpers[0] = (Bumper){180, 150, 22, kick};
+    t.shot = (Shot){0, speed};
+    Sim sim;
+    sim_init(&sim, &t);
+    sim_launch(&sim);
+    while (sim.hits == 0 && sim.in_play)
+        sim_step(&sim);
+    CHECK(sim.hits == 1 && sim.vx == 0);
+    CHECK_NEAR(sim.hit_speed[0], sim.vy, 1e-9);
+    return sim.hit_speed[0];
+}
+
+static void test_each_bumper_has_its_own_kick(void)
+{
+    /* A slow ball, here arriving at about 475 mm/s, leaves at the kick of the
+     * bumper it struck. */
+    CHECK(thrown_off(700, 700) == 700);
+    CHECK(thrown_off(1200, 700) == 1200);
+    CHECK(thrown_off(500, 700) == 500);
+    /* With too little kick to matter it bounces off, a little slower than it
+     * came; so does a fast ball, which no kick slows. */
+    double bounce = thrown_off(0, 700);
+    CHECK(bounce > 400 && bounce < 475);
+    CHECK(thrown_off(300, 700) == bounce);
+    double fast = thrown_off(700, 2000);
+    CHECK(fast > 1700 && fast < 2000);
+    CHECK(thrown_off(0, 2000) == fast && thrown_off(1500, 2000) == fast);
+
+    /* On the stock table, only the kicks of the bumpers a shot strikes, and
+     * only from the first of them on, make any difference to it. */
+    Table t = stock();
+    static Prediction stock_shot, kicked;
+    predict_shot(&t, &stock_shot);
+    CHECK(stock_shot.line.n_hits >= 2);
+    const LineHit first = stock_shot.line.hits[0];
+    CHECK(first.off == BUMPER_DEFAULT_KICK);
+
+    Table harder = t;
+    CHECK(table_set_bumper_kick(&harder, first.bumper, 900));
+    predict_shot(&harder, &kicked);
+    CHECK(kicked.line.hits[0].bumper == first.bumper && kicked.line.hits[0].off == 900);
+    CHECK(kicked.line.hits[0].at.x == first.at.x && kicked.line.hits[0].at.y == first.at.y);
+    CHECK(kicked.line.hits[0].vertex == first.vertex);
+    CHECK(memcmp(kicked.line.points, stock_shot.line.points,
+                 sizeof(Point) * (size_t)(first.vertex + 1)) == 0);
+    Point a = stock_shot.line.points[first.vertex + 1], b = kicked.line.points[first.vertex + 1];
+    CHECK(a.x != b.x || a.y != b.y);
+    CHECK(kicked.duration != stock_shot.duration);
+
+    Table aside = t;
+    CHECK(table_place_bumper(&aside, 2, 40, 40));
+    predict_shot(&aside, &stock_shot);
+    for (int i = 0; i < stock_shot.line.n_hits; i++)
+        CHECK(stock_shot.line.hits[i].bumper != 2);
+    CHECK(table_set_bumper_kick(&aside, 2, 2000));
+    predict_shot(&aside, &kicked);
+    CHECK(kicked.line.n_points == stock_shot.line.n_points);
+    CHECK(memcmp(kicked.line.points, stock_shot.line.points,
+                 sizeof(Point) * (size_t)stock_shot.line.n_points) == 0);
 }
 
 static void test_preview_is_what_plays(void)
@@ -572,10 +674,53 @@ static void test_finds_where_shots_part(void)
     CHECK(p.step >= saved.steps[first.vertex] - 8 && p.step <= saved.steps[first.vertex] + 8);
     CHECK_NEAR(hypot(p.at.x - first.at.x, p.at.y - first.at.y), 0, 15);
 
+    /* Leave that bumper where it is and give it more kick: both shots strike
+     * it on the same spot, and part there because it threw them off at
+     * different speeds. Either way about, that bumper is named. */
+    Table kicked = t;
+    CHECK(table_set_bumper_kick(&kicked, first.bumper, 900));
+    play_line(&kicked, &again, 10);
+    CHECK(shotline_parting(&saved, &again, &p));
+    CHECK(p.struck == STRUCK_ALIKE && p.bumper == first.bumper);
+    CHECK(p.at.x == first.at.x && p.at.y == first.at.y);
+    CHECK(p.step == saved.steps[first.vertex]);
+    CHECK(shotline_parting(&again, &saved, &p));
+    CHECK(p.struck == STRUCK_ALIKE && p.bumper == first.bumper);
+    CHECK(p.step == saved.steps[first.vertex]);
+    /* The replay is seen to part as soon as it has struck the bumper. */
+    play_line(&kicked, &part, (saved.steps[first.vertex] - 0.5) * SIM_DT);
+    CHECK(part.n_hits == 1 && part.steps[part.n_points - 1] == saved.steps[first.vertex]);
+    CHECK(shotline_parting(&saved, &part, &p) && p.struck == STRUCK_ALIKE);
+    play_line(&kicked, &part, (saved.steps[first.vertex] - 1.5) * SIM_DT);
+    CHECK(part.n_hits == 0 && part.n_points > 10);
+    CHECK(!shotline_parting(&saved, &part, &p));
+
+    /* The kick of a later bumper parts them later, at that bumper. */
+    const LineHit second = saved.hits[1];
+    CHECK(second.bumper != first.bumper && second.off == BUMPER_DEFAULT_KICK);
+    kicked = t;
+    CHECK(table_set_bumper_kick(&kicked, second.bumper, 1000));
+    play_line(&kicked, &again, 10);
+    CHECK(shotline_parting(&saved, &again, &p));
+    CHECK(p.struck == STRUCK_ALIKE && p.bumper == second.bumper);
+    CHECK(p.at.x == second.at.x && p.at.y == second.at.y);
+
+    /* A kick too small to change how the ball came off parts nothing. */
+    Table fast = empty_table();
+    fast.n_bumpers = 1;
+    fast.bumpers[0] = (Bumper){180, 150, 22, BUMPER_DEFAULT_KICK};
+    fast.shot = (Shot){0, 2000};
+    play_line(&fast, &part, 10);
+    CHECK(part.n_hits >= 1 && part.hits[0].off > 1500);
+    CHECK(table_set_bumper_kick(&fast, 0, 1500));
+    play_line(&fast, &again, 10);
+    CHECK(!shotline_parting(&part, &again, &p));
+    play_line(&t, &again, 10);
+
     /* A bumper put in the way of a shot that struck nothing. */
     Table open = empty_table();
     open.n_bumpers = 1;
-    open.bumpers[0] = (Bumper){30, 30, 22};
+    open.bumpers[0] = (Bumper){30, 30, 22, BUMPER_DEFAULT_KICK};
     open.shot = (Shot){30, 600};
     play_line(&open, &saved, 10);
     CHECK(saved.n_hits == 0 && saved.n_points > 100);
@@ -613,7 +758,7 @@ static void test_moving_a_bumper_changes_the_shot(void)
     /* A preview that never drains stops at the time limit. */
     Table box = empty_table();
     box.n_bumpers = 1;
-    box.bumpers[0] = (Bumper){180, 500, 22};
+    box.bumpers[0] = (Bumper){180, 500, 22, BUMPER_DEFAULT_KICK};
     box.shot = (Shot){0, 0};
     predict_shot(&box, &after);
     CHECK(!after.drained);
@@ -745,12 +890,14 @@ int main(int argc, char **argv)
         void (*run)(void);
     } tests[] = {
         {"loads the fixture", test_loads_fixture},
+        {"loads bumper kicks", test_loads_bumper_kicks},
         {"rejects bad fixtures", test_rejects_bad_fixtures},
         {"shot direction", test_shot_direction},
         {"a dropped ball drains on time", test_drop_drains_on_time},
         {"walls keep the ball in", test_walls_keep_the_ball_in},
         {"wall bounce loses speed", test_wall_bounce_loses_speed},
         {"bumper kicks", test_bumper_kicks},
+        {"each bumper has its own kick", test_each_bumper_has_its_own_kick},
         {"preview is what plays", test_preview_is_what_plays},
         {"hits are numbered in order", test_hits_are_numbered_in_order},
         {"a long rally keeps its recent hits", test_long_rally_keeps_recent_hits},

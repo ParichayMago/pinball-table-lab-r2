@@ -30,7 +30,7 @@ static void add_point(ShotLine *line, double x, double y, long step)
     line->steps[line->n_points++] = step;
 }
 
-static void add_hit(ShotLine *line, double x, double y, long step, int bumper)
+static void add_hit(ShotLine *line, double x, double y, long step, int bumper, double off)
 {
     /* The hit gets its own point, so its mark sits on a corner of the line
      * rather than beside a corner cut between two samples. */
@@ -44,6 +44,7 @@ static void add_hit(ShotLine *line, double x, double y, long step, int bumper)
         .number = ++line->hits_seen,
         .bumper = bumper,
         .vertex = line->n_points - 1,
+        .off = off,
     };
 }
 
@@ -59,7 +60,7 @@ void shotline_record(ShotLine *line, const Sim *sim)
     for (int i = 0; i < sim->table->n_bumpers; i++) {
         if (sim->hit_step[i] != sim->steps)
             continue;
-        add_hit(line, sim->x, sim->y, sim->steps, i);
+        add_hit(line, sim->x, sim->y, sim->steps, i, sim->hit_speed[i]);
         hit = true;
     }
     if (!hit && (!sim->in_play || sim->steps % LINE_SAMPLE_STEPS == 0))
@@ -114,8 +115,21 @@ bool shotline_parting(const ShotLine *first, const ShotLine *second, Parting *ou
         i++;
     while (j < b->n_points && b->steps[j] < from)
         j++;
+    int ha = 0, hb = 0; /* each line's next hit at or after its current point */
     while (i < a->n_points && j < b->n_points && a->steps[i] == b->steps[j] &&
            a->points[i].x == b->points[j].x && a->points[i].y == b->points[j].y) {
+        while (ha < a->n_hits && a->hits[ha].vertex < i)
+            ha++;
+        while (hb < b->n_hits && b->hits[hb].vertex < j)
+            hb++;
+        /* A bumper both struck here, on the same spot, parts them itself if it
+         * threw one off faster than the other. */
+        if (ha < a->n_hits && hb < b->n_hits && a->hits[ha].vertex == i &&
+            b->hits[hb].vertex == j && a->hits[ha].bumper == b->hits[hb].bumper &&
+            a->hits[ha].off != b->hits[hb].off) {
+            *out = (Parting){a->points[i], a->steps[i], a->hits[ha].bumper, STRUCK_ALIKE};
+            return true;
+        }
         i++;
         j++;
         shared++;
