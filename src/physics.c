@@ -35,8 +35,15 @@ void sim_reset(Sim *sim)
 
 void sim_launch(Sim *sim)
 {
+    sim_launch_from(sim, sim->table->ball_x, sim->table->ball_y, &sim->table->shot);
+}
+
+void sim_launch_from(Sim *sim, double x, double y, const Shot *shot)
+{
     sim_reset(sim);
-    shot_velocity(&sim->table->shot, &sim->vx, &sim->vy);
+    sim->x = x;
+    sim->y = y;
+    shot_velocity(shot, &sim->vx, &sim->vy);
     sim->in_play = true;
     sim->drained = false;
 }

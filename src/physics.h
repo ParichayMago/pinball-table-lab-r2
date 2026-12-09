@@ -31,6 +31,9 @@ void sim_reset(Sim *sim);
 /* Starts the table's shot from the start position. */
 void sim_launch(Sim *sim);
 
+/* Starts the given shot from (x, y) instead. */
+void sim_launch_from(Sim *sim, double x, double y, const Shot *shot);
+
 /* Advances by SIM_DT. */
 void sim_step(Sim *sim);
 

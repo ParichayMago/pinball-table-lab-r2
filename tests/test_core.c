@@ -352,6 +352,253 @@ static void test_long_rally_keeps_recent_hits(void)
     CHECK(line.hits[LINE_MAX_HITS - 1].number == 3 * LINE_MAX_HITS);
 }
 
+static void test_line_plays_back_in_time(void)
+{
+    static ShotLine line;
+    Point at;
+    shotline_clear(&line);
+    CHECK(!shotline_at(&line, 0, &at));
+
+    /* Every step of a recorded shot is found again on its line: exactly at the
+     * line's own points, and between them to within the corner the line cuts
+     * where the ball bounced off a wall or a flipper. */
+    Table t = stock();
+    Sim sim;
+    sim_init(&sim, &t);
+    sim_launch(&sim);
+    shotline_start(&line, &sim);
+    enum { MAX_FLOWN = 8 * 480 };  /* PREDICT_SECONDS of steps: the stock shot drains sooner */
+    static Point flown[MAX_FLOWN + 1];
+    flown[0] = (Point){sim.x, sim.y};
+    while (sim.in_play && sim.steps < MAX_FLOWN) {
+        sim_step(&sim);
+        shotline_record(&line, &sim);
+        flown[sim.steps] = (Point){sim.x, sim.y};
+    }
+    long last = sim.steps;
+    CHECK(!sim.in_play);
+    CHECK(line.n_hits >= 2);
+    CHECK(line.steps[0] == 0 && line.steps[line.n_points - 1] == last);
+    for (long step = 0; step <= last && !failures; step++) {
+        CHECK(shotline_at(&line, step, &at));
+        CHECK_NEAR(hypot(at.x - flown[step].x, at.y - flown[step].y), 0, 3.0);
+        if (step % LINE_SAMPLE_STEPS == 0)
+            CHECK(at.x == flown[step].x && at.y == flown[step].y);
+    }
+
+    /* Outside the shot's time the ball waits at the start and rests at the end. */
+    CHECK(shotline_at(&line, -5, &at) && at.x == t.ball_x && at.y == t.ball_y);
+    CHECK(shotline_at(&line, last + 1000, &at));
+    CHECK(at.x == flown[last].x && at.y == flown[last].y);
+
+    /* A rally that outgrew its line plays back the part that was kept. */
+    t = empty_table();
+    sim_init(&sim, &t);
+    sim.in_play = true;
+    shotline_start(&line, &sim);
+    long steps = 3L * LINE_MAX_POINTS * LINE_SAMPLE_STEPS;
+    for (long step = 1; step <= steps; step++) {
+        sim.steps = step;
+        sim.x = (double)step;
+        shotline_record(&line, &sim);
+    }
+    CHECK(line.steps[0] > 0 && line.steps[line.n_points - 1] == steps);
+    CHECK(shotline_at(&line, 0, &at) && at.x == (double)line.steps[0]);
+    CHECK(shotline_at(&line, steps - 6, &at) && at.x == (double)(steps - 6));
+}
+
+/* Plays the recorded shot again on the table as it is, recording it afresh.
+ * Returns how many steps it took and fills flown with the ball's position
+ * after each one. */
+static long play_again(const Table *t, const ShotInputs *in, ShotInputs *again, Point *flown,
+                       long max_steps, int *hits)
+{
+    Sim sim;
+    sim_init(&sim, t);
+    /* Whatever the flippers were doing before must not carry into the shot. */
+    sim.lift[1] = FLIPPER_SWING / 3;
+    sim.pressed[1] = true;
+    inputs_launch(in, &sim);
+    inputs_start(again, &sim, &in->shot);
+    while (sim.in_play && sim.steps < max_steps) {
+        inputs_apply(in, &sim);
+        inputs_record(again, &sim);
+        sim_step(&sim);
+        flown[sim.steps] = (Point){sim.x, sim.y};
+    }
+    *hits = sim.hits;
+    return sim.in_play ? -1 : sim.steps;
+}
+
+static void test_recorded_shot_plays_again(void)
+{
+    enum { MAX_STEPS = 8 * 480 };
+    static Point first[MAX_STEPS + 1], second[MAX_STEPS + 1];
+    static ShotInputs in, again, unflipped;
+
+    /* The stock shot, with the left flipper already half raised as it leaves
+     * and both flippers worked while it is in play. */
+    Table t = stock();
+    Sim sim;
+    sim_init(&sim, &t);
+    sim.pressed[0] = true;
+    run_for(&sim, FLIPPER_SWING / 24.0 / 2);
+    CHECK(sim.lift[0] > 0 && sim.lift[0] < FLIPPER_SWING);
+    sim_launch(&sim);
+    inputs_start(&in, &sim, &t.shot);
+    while (sim.in_play && sim.steps < MAX_STEPS) {
+        sim.pressed[0] = sim.steps < 300 || (sim.steps >= 700 && sim.steps < 760);
+        sim.pressed[1] = sim.steps >= 500;
+        inputs_record(&in, &sim);
+        sim_step(&sim);
+        first[sim.steps] = (Point){sim.x, sim.y};
+    }
+    long steps = sim.steps;
+    int hits = sim.hits, again_hits;
+    CHECK(!sim.in_play);
+    CHECK(in.n_flips == 5);
+    CHECK(in.x == t.ball_x && in.y == t.ball_y);
+
+    /* Played again on the same layout it takes the same path to the last
+     * step, wherever the ball and the aim have been moved to meanwhile. */
+    Table now = t;
+    CHECK(table_place_ball(&now, 120, 300));
+    now.shot = (Shot){40, 300};
+    CHECK(play_again(&now, &in, &again, second, MAX_STEPS, &again_hits) == steps);
+    CHECK(again_hits == hits);
+    CHECK(memcmp(first + 1, second + 1, sizeof(Point) * (size_t)steps) == 0);
+    CHECK(again.n_flips == in.n_flips && again.x == in.x && again.y == in.y);
+    CHECK(memcmp(again.flips, in.flips, sizeof in.flips[0] * (size_t)in.n_flips) == 0);
+    CHECK(memcmp(again.lift, in.lift, sizeof in.lift) == 0);
+
+    /* The flips were part of that: without them the shot goes another way. */
+    sim_init(&sim, &t);
+    sim_launch(&sim);
+    inputs_start(&unflipped, &sim, &t.shot);
+    CHECK(unflipped.n_flips == 1 && unflipped.flips[0].pressed == 0);
+    long plain = play_again(&t, &unflipped, &again, second, MAX_STEPS, &again_hits);
+    CHECK(plain > 0);
+    CHECK(plain != steps || memcmp(first + 1, second + 1, sizeof(Point) * (size_t)steps) != 0);
+
+    /* On a changed layout the same shot shows what the change did: the same
+     * path up to the bumper that moved, another from there. */
+    CHECK(table_place_bumper(&now, 1, 228, 190));
+    long moved = play_again(&now, &in, &again, second, MAX_STEPS, &again_hits);
+    CHECK(moved > 0);
+    long same = 0;
+    while (same < steps && same < moved && first[same + 1].x == second[same + 1].x &&
+           first[same + 1].y == second[same + 1].y)
+        same++;
+    CHECK(same > 100 && same < steps);
+
+    /* More flips than can be kept: the shot still records and plays. */
+    sim_init(&sim, &t);
+    sim_launch(&sim);
+    inputs_start(&in, &sim, &t.shot);
+    for (long step = 0; step < 3 * INPUTS_MAX_FLIPS; step++) {
+        sim.steps = step;
+        sim.pressed[0] = step % 2;
+        inputs_record(&in, &sim);
+    }
+    CHECK(in.n_flips == INPUTS_MAX_FLIPS);
+    sim.steps = 3 * INPUTS_MAX_FLIPS;
+    inputs_apply(&in, &sim);
+    CHECK(sim.pressed[0] == (INPUTS_MAX_FLIPS - 1) % 2);
+}
+
+/* Plays the table's shot with the flippers at rest, for at most `seconds`. */
+static void play_line(const Table *t, ShotLine *line, double seconds)
+{
+    Sim sim;
+    sim_init(&sim, t);
+    sim_launch(&sim);
+    shotline_start(line, &sim);
+    while (sim.in_play && sim_time(&sim) < seconds) {
+        sim_step(&sim);
+        shotline_record(line, &sim);
+    }
+}
+
+static void test_finds_where_shots_part(void)
+{
+    static ShotLine saved, again, part;
+    Parting p;
+
+    /* The same shot on the same table never leaves its own line, nor does a
+     * shot that was stopped part-way, or one still being played. */
+    Table t = stock();
+    play_line(&t, &saved, 10);
+    play_line(&t, &again, 10);
+    CHECK(saved.n_hits >= 2);
+    CHECK(!shotline_parting(&saved, &again, &p));
+    play_line(&t, &part, 0.3);
+    CHECK(part.n_points > 10 && part.n_points < saved.n_points);
+    CHECK(!shotline_parting(&saved, &part, &p) && !shotline_parting(&part, &saved, &p));
+    shotline_clear(&part);
+    CHECK(!shotline_parting(&saved, &part, &p));
+
+    /* Take away the bumper the shot struck first: the two part where the
+     * saved shot struck it, and that bumper is named. */
+    const LineHit first = saved.hits[0];
+    Table moved = t;
+    CHECK(table_place_bumper(&moved, first.bumper, 300, 60));
+    play_line(&moved, &again, 10);
+    CHECK(shotline_parting(&saved, &again, &p));
+    CHECK(p.struck == STRUCK_FIRST && p.bumper == first.bumper);
+    CHECK(p.at.x == first.at.x && p.at.y == first.at.y);
+    CHECK(p.step == saved.steps[first.vertex]);
+    /* The other way about, the second shot is the one that struck it. */
+    CHECK(shotline_parting(&again, &saved, &p));
+    CHECK(p.struck == STRUCK_SECOND && p.bumper == first.bumper);
+    CHECK(p.at.x == first.at.x && p.at.y == first.at.y);
+
+    /* Up to there the ball of each was in the same place at every step, give
+     * or take the corner a line cuts on its way to the next point. */
+    Point on_saved, on_again;
+    for (long step = 0; step < p.step; step++) {
+        CHECK(shotline_at(&saved, step, &on_saved) && shotline_at(&again, step, &on_again));
+        CHECK_NEAR(hypot(on_saved.x - on_again.x, on_saved.y - on_again.y), 0, 1.0);
+    }
+    CHECK(shotline_at(&saved, p.step + 40, &on_saved) && shotline_at(&again, p.step + 40, &on_again));
+    CHECK(hypot(on_saved.x - on_again.x, on_saved.y - on_again.y) > 20);
+
+    /* Nudge that bumper a little instead: both shots strike it, apart. */
+    moved = t;
+    CHECK(table_place_bumper(&moved, first.bumper, t.bumpers[first.bumper].x - 1.5,
+                             t.bumpers[first.bumper].y + 1));
+    play_line(&moved, &again, 10);
+    CHECK(shotline_parting(&saved, &again, &p));
+    CHECK(p.bumper == first.bumper && p.struck != STRUCK_NEITHER);
+    CHECK(p.step >= saved.steps[first.vertex] - 8 && p.step <= saved.steps[first.vertex] + 8);
+    CHECK_NEAR(hypot(p.at.x - first.at.x, p.at.y - first.at.y), 0, 15);
+
+    /* A bumper put in the way of a shot that struck nothing. */
+    Table open = empty_table();
+    open.n_bumpers = 1;
+    open.bumpers[0] = (Bumper){30, 30, 22};
+    open.shot = (Shot){30, 600};
+    play_line(&open, &saved, 10);
+    CHECK(saved.n_hits == 0 && saved.n_points > 100);
+    Point mid = saved.points[40];
+    Table blocked = open;
+    CHECK(table_place_bumper(&blocked, 0, mid.x, mid.y));
+    play_line(&blocked, &again, 10);
+    CHECK(shotline_parting(&saved, &again, &p));
+    CHECK(p.struck == STRUCK_SECOND && p.bumper == 0);
+    CHECK(p.step > 0 && p.step < saved.steps[40]);
+    CHECK_NEAR(hypot(p.at.x - blocked.bumpers[0].x, p.at.y - blocked.bumpers[0].y),
+               blocked.bumpers[0].r + blocked.ball_r, 1e-6);
+
+    /* Parted with no bumper struck: a different aim from the same start. The
+     * spot is then the last point the two lines share, here the start. */
+    Table aimed = open;
+    aimed.shot.angle_deg += 20;
+    play_line(&aimed, &again, 10);
+    CHECK(shotline_parting(&saved, &again, &p));
+    CHECK(p.struck == STRUCK_NEITHER && p.bumper == -1 && p.step == 0);
+    CHECK(p.at.x == open.ball_x && p.at.y == open.ball_y);
+}
+
 static void test_moving_a_bumper_changes_the_shot(void)
 {
     Table t = stock();
@@ -507,6 +754,9 @@ int main(int argc, char **argv)
         {"preview is what plays", test_preview_is_what_plays},
         {"hits are numbered in order", test_hits_are_numbered_in_order},
         {"a long rally keeps its recent hits", test_long_rally_keeps_recent_hits},
+        {"a line plays back in time", test_line_plays_back_in_time},
+        {"a recorded shot plays again", test_recorded_shot_plays_again},
+        {"finds where two shots part", test_finds_where_shots_part},
         {"moving a bumper changes the shot", test_moving_a_bumper_changes_the_shot},
         {"flipper strikes the ball", test_flipper_strikes_the_ball},
         {"placement rules", test_placement_rules},
